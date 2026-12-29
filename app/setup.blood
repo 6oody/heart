@@ -16,6 +16,8 @@ pub shareable extern service Setup {
     fn remove_dir(@ptr path: [u16]) -> i32 = "RemoveDirectoryW";
     fn find_window(@ptr class: [u16], title: u64) -> u64 = "FindWindowW";
     fn post(h: u64, m: u32, w: u64, l: u64) -> i32 = "PostMessageW";
+    fn open_mutex(access: u32, inherit: i32, @ptr name: [u16]) -> u64 = "OpenMutexW";
+    fn close(h: u64) -> i32 = "CloseHandle";
     fn sleep(ms: u32) = "Sleep";
 }
 
@@ -38,12 +40,19 @@ fn shortcut_path() -> str needs { heimdall_blood.win_index.WinIndex } {
     "${heimdall_blood.win_index.shell_folder(PROGRAMS)}\\Heart.lnk"
 }
 
-// Ask a running Heart to quit and wait until its window is gone.
+// Ask a running Heart to quit and wait until it has. One that is only just
+// starting has no window yet but already holds the single-instance mutex, so
+// Heart counts as gone only after both have been absent for a while.
 fn quit_running() needs { Setup } {
-    for i in 0u64..60u64 {
+    let absent: u64 = 0u64
+    for i in 0u64..150u64 {
         let h = Setup.find_window(wide("HeartWindow").view_of(), 0u64)
-        if h == 0u64 { return }
-        if i == 0u64 { let _ = Setup.post(h, heimdall_blood.win_window.APP_QUIT, 0u64, 0u64) }
+        if h != 0u64 && i % 10u64 == 0u64 { let _ = Setup.post(h, heimdall_blood.win_window.APP_QUIT, 0u64, 0u64) }
+        // SYNCHRONIZE
+        let mutex = Setup.open_mutex(0x100000u32, 0i32, wide(heimdall_blood.win_window.MUTEX_NAME).view_of())
+        if mutex != 0u64 { let _ = Setup.close(mutex) }
+        absent = if h == 0u64 && mutex == 0u64 { absent + 1u64 } else { 0u64 }
+        if absent >= 12u64 { return }
         Setup.sleep(100u32)
     }
 }

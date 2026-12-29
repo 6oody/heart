@@ -44,4 +44,9 @@ Check 'shortcut gone' (-not (Test-Path "$env:APPDATA\Microsoft\Windows\Start Men
 Check 'login entry gone' (-not (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run').Heart)
 Check 'not listed any more' (-not (Test-Path $key))
 Check 'no Heart process left' (-not (Get-Process heart,heart-indexer -ErrorAction SilentlyContinue))
+# Uninstall while Heart is still starting: nothing may stay behind.
+foreach($delay in 0,150,400,900){
+  $c=Run $Setup '--install --quiet'; Start-Sleep -Milliseconds $delay; $d=Run $exe '--uninstall --quiet'
+  Check "uninstall $delay ms after setup ($c, $d)" ($c -eq 0 -and $d -eq 0 -and (Wait-For 60 { -not (Test-Path $dir) }) -and -not (Get-Process heart -ErrorAction SilentlyContinue))
+}
 "$script:bad failed"; if($script:bad){ exit 1 }
