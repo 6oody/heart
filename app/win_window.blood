@@ -159,6 +159,8 @@ const WM_QUIT: u32 = 0x0012u32
 const APP_TRAY: u32 = 0x8001u32
 const APP_SHOW: u32 = 0x8002u32
 const APP_HOOK_HOTKEY: u32 = 0x8003u32
+// Sent by the installer and uninstaller.
+pub const APP_QUIT: u32 = 0x8004u32
 // Relayed sent-messages: the window proc re-posts these so poll_event sees
 // them in order with everything else.
 const RELAY_PAINT: u32 = 0x8401u32
@@ -514,6 +516,8 @@ pub struct Window {
     icon_rects: Vec<i32> = []
     // Render tests: no swapchain, read the finished frame back instead.
     pub offscreen: bool = false
+    // Render tests: pretend the monitor has this DPI; 0 = ask Windows.
+    pub force_dpi: u32 = 0u32
     layered: bool = false
     cap_dc: u64 = 0u64
     cap_bitmap: u64 = 0u64
@@ -897,7 +901,7 @@ pub fn Window.center_on_cursor_monitor(mut w: Window) needs { WinWindow } {
     let _ = WinWindow.monitor_info(monitor, mut info)
     // Move onto the monitor first so GetDpiForWindow reports its scale.
     let _ = WinWindow.set_window_pos(w.hwnd, 0i64, info[5], info[6], w.width, w.height, 0x14u32)
-    w.dpi = dpi_of(w.hwnd)
+    w.dpi = if w.force_dpi != 0u32 { w.force_dpi } else { dpi_of(w.hwnd) }
     let dip_w = if w.dip_w > 0i32 { w.dip_w } else { w.width }
     let dip_h = if w.dip_h > 0i32 { w.dip_h } else { w.height }
     w.width = dip_w * w.dpi.to_i32() / 96i32
@@ -1126,6 +1130,7 @@ pub fn Window.poll_event(mut w: Window) -> Event needs { WinWindow } {
         if m == WM_QUIT { return .Quit }
         if m == WM_HOTKEY || m == APP_HOOK_HOTKEY { return .Hotkey }
         if m == APP_SHOW { return .ShowRequested }
+        if m == APP_QUIT { return .Quit }
         if m == RELAY_PAINT { return .Paint }
         if m == RELAY_FOCUS_LOST { return .FocusLost }
         if m == RELAY_FOCUS_GAINED { return .FocusGained }

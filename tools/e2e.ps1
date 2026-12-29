@@ -1,0 +1,45 @@
+# End-to-end test on a clean, disposable Windows machine (GitHub Actions):
+# install, start, search service, Home key, uninstall. Never run it on a PC
+# where Heart is in use: it installs and removes the real thing.
+param($Setup,$Out='.')
+if(-not $env:GITHUB_ACTIONS){ throw 'This test removes Heart from the PC it runs on. Only for CI.' }
+$ErrorActionPreference='Stop'; $script:bad=0
+function Check($name,$ok){ if($ok){ "ok    $name" }else{ "FAIL  $name"; $script:bad++ } }
+function Wait-For($seconds,[scriptblock]$test){ $sw=[Diagnostics.Stopwatch]::StartNew(); while($sw.Elapsed.TotalSeconds -lt $seconds){ if(& $test){ return $true }; Start-Sleep -Milliseconds 250 }; $false }
+$dir="$env:LOCALAPPDATA\Programs\Heart"; $exe="$dir\heart.exe"; $key='HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Heart'
+$p=Start-Process $Setup '--install --quiet' -PassThru -Wait; Check "setup exit code $($p.ExitCode)" ($p.ExitCode -eq 0)
+Check 'heart.exe in place' (Test-Path $exe)
+Check 'running from its folder' (Wait-For 15 { Get-Process heart -ErrorAction SilentlyContinue | Where-Object Path -eq $exe })
+Check 'Start menu shortcut' (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Heart.lnk")
+Check 'starts at login' ((Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run').Heart -like "*$exe*--background*")
+Check 'listed in installed apps' ((Get-ItemProperty $key).DisplayName -eq 'Heart')
+# Search service
+$p=Start-Process $exe '--install-service' -PassThru -Wait; Check "service setup exit code $($p.ExitCode)" ($p.ExitCode -eq 0)
+$svc=Get-CimInstance Win32_Service -Filter "Name='HeartIndexer'"; Check 'service runs from Program Files' ($svc.State -eq 'Running' -and $svc.PathName -eq "`"$env:ProgramFiles\Heart\heart-indexer.exe`" --service")
+$acl=(icacls "$env:ProgramFiles\Heart\index") -join ' '; Check 'index private to SYSTEM and administrators' ($acl -notmatch 'Users|Everyone')
+Check 'index ready' (Wait-For 240 { (Get-Content "$env:ProgramFiles\Heart\indexer.log" -ErrorAction SilentlyContinue) -match '^\d+ C:\\ ready' })
+Get-Content "$env:ProgramFiles\Heart\indexer.log"
+function Find($q){ $o=[IO.Path]::GetTempFileName(); $r=Start-Process $exe "pipe-test $q" -PassThru -Wait -RedirectStandardOutput $o; $t=(Get-Content $o -Raw); Remove-Item $o; if($t -match 'hits=(\d+)'){ [int]$matches[1] }else{ -1 } }
+Check 'finds notepad.exe' ((Find 'notepad.exe') -gt 0)
+$new="C:\heart-e2e-marker-$PID.txt"; 'x' | Out-File $new
+Check 'finds a new file' (Wait-For 30 { (Find "heart-e2e-marker-$PID") -eq 1 })
+Rename-Item $new "heart-e2e-renamed-$PID.txt"
+Check 'follows a rename' (Wait-For 30 { (Find "heart-e2e-renamed-$PID") -eq 1 -and (Find "heart-e2e-marker-$PID") -eq 0 })
+Remove-Item "C:\heart-e2e-renamed-$PID.txt"
+Check 'forgets a deleted file' (Wait-For 30 { (Find "heart-e2e-renamed-$PID") -eq 0 })
+# Home, through Windows and the real hook
+$t=(& "$PSScriptRoot\home.ps1" $exe $Out) -join "`n"; $t
+Check 'Home opens and closes, 4 of 4' ($t -match 'Home opens/closes' -and $t -notmatch 'FAIL' -and $t -match 'alive=True')
+# Update of an installed copy by running setup again
+$p=Start-Process $Setup '--install --quiet' -PassThru -Wait; Check "setup over an installed copy, exit $($p.ExitCode)" ($p.ExitCode -eq 0)
+Check 'exactly one Heart runs' (Wait-For 15 { @(Get-Process heart -ErrorAction SilentlyContinue).Count -eq 1 })
+# Uninstall
+$p=Start-Process $exe '--uninstall --quiet' -PassThru -Wait; Check "uninstall exit code $($p.ExitCode)" ($p.ExitCode -eq 0)
+Check 'program folder gone' (Wait-For 60 { -not (Test-Path $dir) })
+Check 'service gone' (Wait-For 30 { -not (Get-Service HeartIndexer -ErrorAction SilentlyContinue) })
+Check 'service files gone' (Wait-For 10 { -not (Test-Path "$env:ProgramFiles\Heart") })
+Check 'shortcut gone' (-not (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Heart.lnk"))
+Check 'login entry gone' (-not (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run').Heart)
+Check 'not listed any more' (-not (Test-Path $key))
+Check 'no Heart process left' (-not (Get-Process heart,heart-indexer -ErrorAction SilentlyContinue))
+"$script:bad failed"; if($script:bad){ exit 1 }

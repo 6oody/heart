@@ -130,6 +130,8 @@ struct State {
     mft_count: u64 = 0u64
     live_entries: u64 = 0u64
     shown_at: u64 = 0u64
+    // What asked for the panel, for the log.
+    by: str = "start"
     gpu_keep_ms: u32 = GPU_KEEP_MS
     last_toggle: u64 = 0u64
     focused: bool = false
@@ -1012,12 +1014,12 @@ priv fn change_option(mut l: State, id: str) -> Outcome
     .Refresh
 }
 
-priv fn install_service(mut l: State) -> Outcome needs { heimdall_blood.win_apps.WinApps, heimdall_blood.win_sys.WinSys } {
+priv fn install_service(mut l: State) -> Outcome needs { heimdall_blood.work.Threads, heimdall_blood.win_sys.WinSys } {
     let exe = heimdall_blood.win_sys.exe_path() ?? return .Stay
     // The panel would cover the question Windows asks.
-    if heimdall_blood.win_apps.run_elevated(exe, "--install-service") { l.service = .Unknown; return .Hide }
-    l.status = "The search service was not installed"
-    .Stay
+    l.crew.ask(heimdall_blood.work.JOB_RUN, 0u64, "service\nThe search service was not installed\n$exe")
+    l.service = .Unknown
+    .Hide
 }
 
 // ---- updates ----
@@ -1106,6 +1108,13 @@ priv fn on_work(mut w: heimdall_blood.win_window.Window, mut l: State, what: u32
         }
         if apps.len() > 0u64 { l.apps = apps }
         refresh_now(mut l, false)
+    } else if what == heimdall_blood.work.GOT_RUN {
+        let failed = std.text.from_utf8(data) catch { std.Malformed { .. } => "" }
+        if failed.starts_with("The ") {
+            let _ = w.balloon("Heart", failed)
+        } else if failed.len() > 0u64 {
+            let _ = w.balloon("Could not open $failed", "It may have been moved or removed.")
+        }
     } else if what == heimdall_blood.work.GOT_RELEASE {
         let text = std.text.from_utf8(data) catch { std.Malformed { .. } => "" }
         let asked = tag == 1u64
@@ -1225,38 +1234,9 @@ priv fn activate(mut l: State, mode: EnterMode) -> Outcome
     }
 
     // App / File rows.
-    match mode {
-        .Open => {
-            let out = launch_row(mut l, row, mode)
-            if out == .Hide { note_launch(mut l, row) }
-            out
-        },
-        .Reveal => {
-            if heimdall_blood.win_apps.reveal(row.payload)
-                || heimdall_blood.win_apps.launch(row.payload) {
-                .Hide
-            } else {
-                l.status = "Could not reveal: ${row.title}"
-                .Stay
-            }
-        },
-        .Admin => {
-            if heimdall_blood.win_apps.launch_admin(row.payload) {
-                .Hide
-            } else {
-                l.status = "Could not run as administrator: ${row.title}"
-                .Stay
-            }
-        },
-        .Properties => {
-            if heimdall_blood.win_sys.open_with_verb(row.payload, "properties") {
-                .Hide
-            } else {
-                l.status = "Could not open properties: ${row.title}"
-                .Stay
-            }
-        },
-    }
+    let out = launch_row(mut l, row, mode)
+    if out == .Hide && mode == .Open { note_launch(mut l, row) }
+    out
 }
 
 priv fn copy_row(mut l: State, row: Row) -> Outcome
@@ -1271,18 +1251,20 @@ priv fn copy_row(mut l: State, row: Row) -> Outcome
     }
 }
 
+// Start it in the background and close the panel now: some programs take
+// seconds to start. A failure comes back as a notification.
 priv fn launch_row(mut l: State, row: Row, mode: EnterMode) -> Outcome
-    needs { heimdall_blood.win_apps.WinApps }
+    needs { heimdall_blood.win_apps.WinApps, heimdall_blood.work.Threads }
 {
     if row.payload.len() == 0u64 { return .Stay }
-    let ok = match mode {
-        .Admin => heimdall_blood.win_apps.launch_admin(row.payload),
-        .Reveal => heimdall_blood.win_apps.reveal(row.payload)
-            || heimdall_blood.win_apps.launch(row.payload),
-        .Properties => heimdall_blood.win_apps.launch(row.payload),
-        .Open => heimdall_blood.win_apps.launch(row.payload),
+    let how = match mode { .Open => "open", .Reveal => "reveal", .Admin => "admin", .Properties => "properties" }
+    if mode == .Admin && !row.payload.contains(":\\") {
+        l.status = "This app cannot run as administrator"
+        return .Stay
     }
-    if ok { .Hide } else { l.status = "Could not open: ${row.title}"; .Stay }
+    heimdall_blood.win_apps.hand_over_foreground()
+    l.crew.ask(heimdall_blood.work.JOB_RUN, 0u64, "$how\n${row.title.replace("\n", " ")}\n${row.payload}")
+    .Hide
 }
 
 priv fn on_key(mut l: State, key: heimdall_blood.win_window.KeyEvent) -> Outcome
@@ -2019,7 +2001,7 @@ priv fn show_window(mut w: heimdall_blood.win_window.Window, mut l: State)
     w.show()
     l.shown_at = heimdall_blood.win_window.tick_ms()
     l.last_toggle = l.shown_at
-    log_line("show visible=${w.is_visible()} foreground=${w.is_foreground()} gpu=${w.gpu_state}/${w.gpu_fail} swap=${w.gpu_swap != 0u64} layered=${w.layered} frame=${w.gpu_frame_ms} size=${w.width}x${w.height} ms=${l.shown_at - t0} refresh=${t_refresh - t0} capture=${t_capture - t_refresh} render=${l.shown_at - t_capture}")
+    log_line("show by=${l.by} visible=${w.is_visible()} foreground=${w.is_foreground()} gpu=${w.gpu_state}/${w.gpu_fail} swap=${w.gpu_swap != 0u64} layered=${w.layered} frame=${w.gpu_frame_ms} size=${w.width}x${w.height} ms=${l.shown_at - t0} refresh=${t_refresh - t0} capture=${t_capture - t_refresh} render=${l.shown_at - t_capture}")
 }
 
 priv fn hide_window(mut w: heimdall_blood.win_window.Window, mut l: State)
@@ -2414,7 +2396,7 @@ priv fn toggle_test() -> u8
 // Hidden visual proof: exercise capture + glass compose + render +
 // icons + animation present without ever showing the window, dump a
 // BMP beside the exe (synthetic backdrop, no screen content).
-priv fn glass_test(force_dark: bool) -> u8
+priv fn glass_test(force_dark: bool, dpi: u32) -> u8
     needs {
         heimdall_blood.work.Threads,
         std.sys.Stdio,
@@ -2428,6 +2410,7 @@ priv fn glass_test(force_dark: bool) -> u8
     log_line("glass-test start")
     let w = heimdall_blood.win_window.create(WIDTH + MARGIN * 2i32, height)
     w.offscreen = true
+    w.force_dpi = dpi
     log_line("glass-test hwnd=${w.hwnd}")
     if w.hwnd == 0u64 { print_line("glass-test FAIL no window\n"); return 1u8 }
     w.center_on_cursor_monitor()
@@ -2635,7 +2618,7 @@ pub fn run() -> u8
     // GUI-subsystem exe: CLI modes borrow the parent terminal console
     // (no console window is ever created for the launcher itself).
     for arg in args {
-        if arg == "selftest" || arg == "--selftest" || arg == "pipe-test" || arg == "toggle-test" || arg == "mem-test" || arg == "core-bench" || arg == "glass-test" || arg == "glass-test-dark" || arg == "glass-test-blue" || arg == "glass-test-orange" || arg == "glass-test-spotlight" {
+        if arg == "selftest" || arg == "--selftest" || arg == "pipe-test" || arg == "toggle-test" || arg == "mem-test" || arg == "core-bench" || arg == "glass-test" || arg == "glass-test-dark" || arg.starts_with("glass-test-1") || arg == "glass-test-blue" || arg == "glass-test-orange" || arg == "glass-test-spotlight" {
             let _ = heimdall_blood.win_window.attach_parent_console()
         }
     }
@@ -2644,8 +2627,11 @@ pub fn run() -> u8
         if arg == "--background" { background = true }
         if arg == "toggle-test" { return toggle_test() }
         if arg == "mem-test" { return mem_test() }
-        if arg == "glass-test" { return glass_test(false) }
-        if arg == "glass-test-dark" { return glass_test(true) }
+        if arg == "glass-test" { return glass_test(false, 0u32) }
+        if arg == "glass-test-120" { return glass_test(false, 120u32) }
+        if arg == "glass-test-144" { return glass_test(false, 144u32) }
+        if arg == "glass-test-192" { return glass_test(true, 192u32) }
+        if arg == "glass-test-dark" { return glass_test(true, 0u32) }
         if arg == "glass-test-blue" { return glass_test_solid(1i32, 36i32, 86i32, "blue", false) }
         if arg == "glass-test-orange" { return glass_test_solid(240i32, 120i32, 20i32, "orange", false) }
         if arg == "glass-test-spotlight" { return glass_test_solid(70i32, 110i32, 220i32, "spotlight", true) }
@@ -2703,6 +2689,7 @@ pub fn run() -> u8
     if trial { l.recents = [] }
     use_theme(mut l)
     l.accent = heimdall_blood.win_window.rgb(0u32, 122u32, 255u32)
+    if !trial { heimdall_blood.setup.refresh_version() }
     // Left over from an update.
     match heimdall_blood.win_sys.exe_path() { .Some(exe) => { let _ = heimdall_blood.win_index.delete_file("$exe.old.exe") }, .None => {} }
 
@@ -2776,14 +2763,15 @@ pub fn run() -> u8
                 } else if l.visible {
                     hide_window(mut w, mut l)
                 } else {
+                    l.by = "hotkey"
                     show_window(mut w, mut l)
                 }
             },
             // One click on the tray icon arrives as several messages.
-            .ShowRequested => if !just_shown(l) { show_window(mut w, mut l) },
+            .ShowRequested => if !just_shown(l) { l.by = "second start"; show_window(mut w, mut l) },
             .Tray(action) => match action {
-                .Open => if !just_shown(l) { show_window(mut w, mut l) },
-                .Balloon => if !just_shown(l) { show_window(mut w, mut l) },
+                .Open => if !just_shown(l) { l.by = "tray"; show_window(mut w, mut l) },
+                .Balloon => if !just_shown(l) { l.by = "notification"; show_window(mut w, mut l) },
                 .Settings => {
                     show_window(mut w, mut l)
                     outcome = open_settings(mut l)

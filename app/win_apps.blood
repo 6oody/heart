@@ -149,6 +149,8 @@ pub shareable extern service WinApps {
     fn wait(h: u64, ms: u32) -> u32 = "WaitForSingleObject";
     fn exit_code(h: u64, mut code: u32) -> i32 = "GetExitCodeProcess";
     fn terminate(h: u64, code: u32) -> i32 = "TerminateProcess";
+    @indirect fn com_text(f: u64, this: u64, @ptr text: [u16]) -> i32;
+    @indirect fn com_save(f: u64, this: u64, @ptr path: [u16], remember: i32) -> i32;
     @indirect fn com_picture(f: u64, this: u64, size: u64, flags: u32, @ptr mut out: [u64]) -> i32;
     fn pause(ms: u32) = "Sleep";
     fn process_heap() -> u64 = "GetProcessHeap";
@@ -205,7 +207,7 @@ fn narrow(units: [u16]) -> str {
 
 /// A GUID written as Microsoft does, laid out in memory (little-endian
 /// first three fields), as two u64 words.
-fn guid(text: str) -> [u64; 2] {
+pub fn guid(text: str) -> [u64; 2] {
     let digits: Vec<u64> = []
     for c in text.chars() {
         let n: u32 = c
@@ -433,6 +435,41 @@ pub fn run_and_wait(file: str, args: str, ms: u32) -> Option<u32> needs { WinApp
     }
     let code: u32 = 1u32
     if WinApps.exit_code(process, mut code) == 0i32 { .None } else { .Some(code) }
+}
+
+/// Start something without a window and do not wait.
+pub fn run_hidden(file: str, args: str) -> bool needs { WinApps } {
+    match shell_run(file, "open", args, true) {
+        .Some(process) => { if process != 0u64 { let _ = WinApps.close_handle(process) }; true },
+        .None => false,
+    }
+}
+
+/// Run elevated (Windows asks first) and wait; None when refused.
+pub fn elevated_and_wait(file: str, args: str, ms: u32) -> Option<u32> needs { WinApps } {
+    let process = shell_run(file, "runas", args, true) ?? return .None
+    if process == 0u64 { return .None }
+    defer { let _ = WinApps.close_handle(process) }
+    let code: u32 = 1u32
+    if WinApps.wait(process, ms) != 0u32 || WinApps.exit_code(process, mut code) == 0i32 { .None } else { .Some(code) }
+}
+
+/// Let whatever starts next come to the front, although the panel is about to
+/// give up the foreground. Call while the panel still has it.
+pub fn hand_over_foreground() needs { WinApps } { let _ = WinApps.allow_foreground(4294967295u32) }
+
+/// Fill in an IShellLinkW, save it as `path` and release it.
+pub fn save_link(link: u64, target: str, about: str, path: str) -> bool needs { WinApps } {
+    if link == 0u64 { return false }
+    defer release(link)
+    // SetPath = slot 20, SetDescription = 7.
+    if WinApps.com_text(slot(link, 20u64), link, wide(target).view_of()) < 0i32 { return false }
+    let _ = WinApps.com_text(slot(link, 7u64), link, wide(about).view_of())
+    let file = as_interface(link, guid("0000010b-0000-0000-c000-000000000046"))
+    if file == 0u64 { return false }
+    defer release(file)
+    // IPersistFile::Save = slot 6.
+    WinApps.com_save(slot(file, 6u64), file, wide(path).view_of(), 1i32) >= 0i32
 }
 
 pub fn run(file: str, args: str) -> bool needs { WinApps } { shell_run(file, "open", args, false).is_some() }

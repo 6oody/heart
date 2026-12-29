@@ -1,0 +1,157 @@
+namespace heimdall_blood.setup
+
+// Heart installs itself: heart.exe copied under another name ("Heart-Setup.exe")
+// or started with --install puts itself in %LOCALAPPDATA%\Programs\Heart, for
+// this user only and without administrator rights. The search service is a
+// separate step in Heart's settings, because that one needs them.
+
+const PROGRAMS: i32 = 0x02i32
+const LOCAL_APPDATA: i32 = 0x1ci32
+const UNINSTALL_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Heart"
+
+pub shareable extern service Setup {
+    fn message(owner: u64, @ptr text: [u16], @ptr title: [u16], how: u32) -> i32 = "MessageBoxW";
+    fn create(@ptr class: [u64], outer: u64, context: u32, @ptr id: [u64], @ptr mut out: [u64]) -> i32 = "CoCreateInstance";
+    fn delete_key(root: u64, @ptr key: [u16]) -> i32 = "RegDeleteKeyW";
+    fn remove_dir(@ptr path: [u16]) -> i32 = "RemoveDirectoryW";
+    fn find_window(@ptr class: [u16], title: u64) -> u64 = "FindWindowW";
+    fn post(h: u64, m: u32, w: u64, l: u64) -> i32 = "PostMessageW";
+    fn sleep(ms: u32) = "Sleep";
+}
+
+fn wide(t: str) -> Vec<u16> { std.sys.utf8_to_utf16_nul(t) }
+
+/// Is this copy of the exe meant to install itself when just opened?
+pub fn is_setup_name(exe: str) -> bool {
+    let name = std.text.lower(exe)
+    let cut = name.len()
+    while cut > 0u64 && name.byte(cut - 1u64) != 92u8 { cut -= 1u64 }
+    name[cut..name.len()].contains("setup")
+}
+
+fn home() -> str needs { heimdall_blood.win_index.WinIndex } {
+    let base = heimdall_blood.win_index.shell_folder(LOCAL_APPDATA)
+    if base.len() == 0u64 { "" } else { "$base\\Programs\\Heart" }
+}
+
+fn shortcut_path() -> str needs { heimdall_blood.win_index.WinIndex } {
+    "${heimdall_blood.win_index.shell_folder(PROGRAMS)}\\Heart.lnk"
+}
+
+// Ask a running Heart to quit and wait until its window is gone.
+fn quit_running() needs { Setup } {
+    for i in 0u64..60u64 {
+        let h = Setup.find_window(wide("HeartWindow").view_of(), 0u64)
+        if h == 0u64 { return }
+        if i == 0u64 { let _ = Setup.post(h, heimdall_blood.win_window.APP_QUIT, 0u64, 0u64) }
+        Setup.sleep(100u32)
+    }
+}
+
+/// 0 when Heart is installed and running, else the step that failed.
+pub fn install(exe: str) -> u32
+    needs {
+        Setup,
+        heimdall_blood.win_apps.WinApps,
+        heimdall_blood.win_index.WinIndex,
+        heimdall_blood.win_sys.WinSys,
+        std.sys.Fs,
+    }
+{
+    let dir = home()
+    if dir.len() == 0u64 { return 2u32 }
+    let made = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    if !made { return 3u32 }
+    let target = "$dir\\heart.exe"
+    if std.text.lower(exe) != std.text.lower(target) {
+        quit_running()
+        // Keep the copy being replaced until the new one is in place.
+        let _ = heimdall_blood.win_index.move_over(target, "$target.old.exe")
+        if !heimdall_blood.win_index.copy_over(exe, target) {
+            let _ = heimdall_blood.win_index.move_over("$target.old.exe", target)
+            return 4u32
+        }
+        let _ = heimdall_blood.win_index.delete_file("$target.old.exe")
+    }
+    if !make_shortcut(target, shortcut_path()) { return 5u32 }
+    let _ = heimdall_blood.win_sys.set_autostart(true, target)
+    if !register(target, dir) { return 6u32 }
+    if heimdall_blood.win_apps.run(target, "") { 0u32 } else { 7u32 }
+}
+
+// The entry in Windows' list of installed apps.
+fn register(target: str, dir: str) -> bool needs { heimdall_blood.win_sys.WinSys } {
+    let root = heimdall_blood.win_sys.HKCU
+    heimdall_blood.win_sys.reg_write_string(root, UNINSTALL_KEY, "DisplayName", "Heart")
+        && heimdall_blood.win_sys.reg_write_string(root, UNINSTALL_KEY, "DisplayVersion", heimdall_blood.prefs.VERSION)
+        && heimdall_blood.win_sys.reg_write_string(root, UNINSTALL_KEY, "Publisher", "Heart")
+        && heimdall_blood.win_sys.reg_write_string(root, UNINSTALL_KEY, "DisplayIcon", target)
+        && heimdall_blood.win_sys.reg_write_string(root, UNINSTALL_KEY, "InstallLocation", dir)
+        && heimdall_blood.win_sys.reg_write_string(root, UNINSTALL_KEY, "UninstallString", "\"$target\" --uninstall")
+        && heimdall_blood.win_sys.reg_write_string(root, UNINSTALL_KEY, "QuietUninstallString", "\"$target\" --uninstall --quiet")
+}
+
+/// After a self-update: keep the version Windows shows current.
+pub fn refresh_version() needs { heimdall_blood.win_sys.WinSys } {
+    let root = heimdall_blood.win_sys.HKCU
+    match heimdall_blood.win_sys.reg_read_string(root, UNINSTALL_KEY, "DisplayVersion") {
+        .Some(v) => if v != heimdall_blood.prefs.VERSION {
+            let _ = heimdall_blood.win_sys.reg_write_string(root, UNINSTALL_KEY, "DisplayVersion", heimdall_blood.prefs.VERSION)
+        },
+        .None => {},
+    }
+}
+
+/// Remove everything install() made, and the search service. Settings and
+/// recent items in %APPDATA%\Heart stay.
+pub fn uninstall(exe: str) -> u32
+    needs {
+        Setup,
+        heimdall_blood.win_apps.WinApps,
+        heimdall_blood.win_index.WinIndex,
+        heimdall_blood.win_sys.WinSys,
+    }
+{
+    let dir = home()
+    // Only ever clean the folder install() uses.
+    if dir.len() == 0u64 || std.text.lower(exe) != std.text.lower("$dir\\heart.exe") { return 2u32 }
+    quit_running()
+    if heimdall_blood.win_index.service_installed() {
+        let _ = heimdall_blood.win_apps.elevated_and_wait(exe, "--uninstall-service", 120000u32)
+    }
+    let _ = heimdall_blood.win_sys.set_autostart(false, exe)
+    let _ = heimdall_blood.win_index.delete_file(shortcut_path())
+    let _ = Setup.delete_key(heimdall_blood.win_sys.HKCU, wide(UNINSTALL_KEY).view_of())
+    for name in ["heart.log", "heart.toml", "heart.exe.old.exe", "heart.exe.new.exe"] {
+        let _ = heimdall_blood.win_index.delete_file("$dir\\$name")
+    }
+    // A running exe cannot delete itself: a hidden command does it once this
+    // process has ended, then removes the folder if nothing else is in it.
+    let _ = heimdall_blood.win_apps.run_hidden("cmd.exe", "/d /c for /l %i in (1,1,20) do @(ping -n 2 127.0.0.1 >nul & del /q \"$exe\" & if not exist \"$exe\" (rd \"$dir\" & exit))")
+    0u32
+}
+
+/// Ask first; for a double-clicked Heart-Setup.exe or Windows' uninstall button.
+pub fn ask(text: str) -> bool needs { Setup } {
+    // MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND; IDYES = 6.
+    Setup.message(0u64, wide(text).view_of(), wide("Heart").view_of(), 0x10024u32) == 6i32
+}
+
+pub fn tell(text: str) needs { Setup } {
+    let _ = Setup.message(0u64, wide(text).view_of(), wide("Heart").view_of(), 0x10040u32)
+}
+
+fn make_shortcut(target: str, path: str) -> bool needs { Setup, heimdall_blood.win_apps.WinApps } {
+    let _ = heimdall_blood.win_apps.start_com()
+    let link: [u64; 1] = [0u64]
+    // CLSID_ShellLink, IID_IShellLinkW; CLSCTX_INPROC_SERVER.
+    if Setup.create(heimdall_blood.win_apps.guid("00021401-0000-0000-c000-000000000046"), 0u64, 1u32, heimdall_blood.win_apps.guid("000214f9-0000-0000-c000-000000000046"), mut link) < 0i32 { return false }
+    heimdall_blood.win_apps.save_link(link[0], target, "Search and open anything", path)
+}
+
+test "setup names" {
+    assert is_setup_name("C:\\Users\\me\\Downloads\\Heart-Setup.exe")
+    assert is_setup_name("D:\\heart-setup (1).exe")
+    assert !is_setup_name("C:\\setup\\heart.exe")
+    assert !is_setup_name("heart.exe")
+}

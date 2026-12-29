@@ -108,6 +108,7 @@ pub shareable extern service WinIndex {
     fn file_times(@ptr path: [u16], level: u32, @ptr mut data: [u8]) -> i32 = "GetFileAttributesExW";
     fn now_filetime(@ptr mut t: [u64]) = "GetSystemTimeAsFileTime";
     fn delete_file(@ptr path: [u16]) -> i32 = "DeleteFileW";
+    fn remove_dir(@ptr path: [u16]) -> i32 = "RemoveDirectoryW";
     fn local_time(@ptr from: [u64], @ptr mut to: [u64]) -> i32 = "FileTimeToLocalFileTime";
     fn time_parts(@ptr from: [u64], @ptr mut to: [u16]) -> i32 = "FileTimeToSystemTime";
     fn ticks() -> u64 = "GetTickCount64";
@@ -1196,6 +1197,28 @@ pub fn move_over(from: str, to: str) -> bool needs { WinIndex } {
     WinIndex.move_file(wide(from).view_of(), wide(to).view_of(), 9u32) != 0i32
 }
 
+pub fn copy_over(from: str, to: str) -> bool needs { WinIndex } {
+    WinIndex.copy_file(wide(from).view_of(), wide(to).view_of(), 0i32) != 0i32
+}
+
+/// A shell folder by CSIDL, "" when unknown.
+pub fn shell_folder(which: i32) -> str needs { WinIndex } {
+    let path: Vec<u16> = Vec.filled(260u64, 0u16)
+    if WinIndex.folder_path(0u64, which, 0u64, 0u32, mut path.view_of_mut()) != 0i32 { "" } else { narrow(path.view_of()) }
+}
+
+/// Is the search service registered? (Needs no special rights.)
+pub fn service_installed() -> bool needs { WinIndex } {
+    // SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS.
+    let scm = WinIndex.open_scm(0u64, 0u64, 1u32)
+    if scm == 0u64 { return false }
+    defer { let _ = WinIndex.close_service(scm) }
+    let service = WinIndex.open_service(scm, wide(SERVICE_NAME).view_of(), 4u32)
+    if service == 0u64 { return false }
+    let _ = WinIndex.close_service(service)
+    true
+}
+
 pub fn delete_file(path: str) -> bool needs { WinIndex } { WinIndex.delete_file(wide(path).view_of()) != 0i32 }
 
 fn two(n: u32) -> str { if n < 10u32 { "0$n" } else { "$n" } }
@@ -1419,7 +1442,7 @@ pub fn service_install() -> u32 needs { WinIndex } {
     0u32
 }
 
-/// Stop and remove the service (elevated). Its files stay in Program Files.
+/// Stop and remove the service and its files (elevated).
 pub fn service_uninstall() -> bool needs { WinIndex } {
     let scm = WinIndex.open_scm(0u64, 0u64, 0xf003fu32)
     if scm == 0u64 { return false }
@@ -1428,7 +1451,24 @@ pub fn service_uninstall() -> bool needs { WinIndex } {
     if service == 0u64 { return false }
     defer { let _ = WinIndex.close_service(service) }
     stop_and_wait(service)
-    WinIndex.delete_service(service) != 0i32
+    let gone = WinIndex.delete_service(service) != 0i32
+    let folder = "${shell_folder(0x26i32)}\\Heart"
+    if folder.len() > 6u64 {
+        for letter in 65u32..91u32 {
+            let name = std.bytes.Bytes.new()
+            name.push_byte(letter.to_u8())
+            let file = "$folder\\index\\${name.to_str() ?? "_"}.idx"
+            let _ = delete_file(file)
+            let _ = delete_file("$file.new")
+        }
+        let _ = WinIndex.remove_dir(wide("$folder\\index").view_of())
+        for name in ["heart-indexer.exe", "heart-indexer.exe.old", "indexer.log"] {
+            // The process may need a moment to let go of its exe.
+            for _ in 0u64..30u64 { if delete_file("$folder\\$name") || WinIndex.last_error() == 2u32 { break }; WinIndex.sleep(100u32) }
+        }
+        let _ = WinIndex.remove_dir(wide(folder).view_of())
+    }
+    gone
 }
 
 // ---- tests (pure parts; Win32 calls need a Windows host) ----

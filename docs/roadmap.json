@@ -1,0 +1,46 @@
+[
+ {
+  "title": "Hard-linked files show one path, and it can be out of date",
+  "body": "The index keeps one name per file record. Files with several hard links (package caches, Windows, Store apps) are listed once, and after a link is removed the shown path may no longer exist. On the test PC one drive has 1.6 million records but 3.2 million names.\n\nWanted: every link is found, and link changes are followed by reading the record again.\n\nLearned from Heimdall 1.0.8, which fixed the same problem."
+ },
+ {
+  "title": "First open after a break takes about 0.35 s",
+  "body": "Five minutes after hiding, Heart gives the graphics device back to save about 35 MB. Making it again takes 170 to 330 ms on a GT 1030, so that one open is slow; others take 50 to 125 ms.\n\nTried and rejected: keeping the driver's code loaded saves only about 30 ms and costs 35 MB while hidden."
+ },
+ {
+  "title": "Search Arabic the way people type it",
+  "body": "`أحمد`, `احمد` and `إحمد` should find each other, as should ة/ه, ى/ي, with or without diacritics and tatweel."
+ },
+ {
+  "title": "Actions menu for a result",
+  "body": "Right click, or a key, on a result: open, show in Explorer, copy path, copy file, open with, run as administrator, delete. Raycast and Flow Launcher have this; Heart has only shortcuts."
+ },
+ {
+  "title": "Screen reader support",
+  "body": "The panel is one drawn surface, so Narrator and NVDA read nothing. Expose the field, the list and the selected row through UI Automation."
+ },
+ {
+  "title": "Update the search service from inside Heart",
+  "body": "A self-update replaces the launcher only. Settings should notice an older service and offer to update it (Windows asks for permission)."
+ },
+ {
+  "title": "Unit and currency conversion",
+  "body": "`10 km in miles`, `72 f in c`, `100 usd in egp`. Units need no network; currency should be opt-in because it does."
+ },
+ {
+  "title": "Clipboard history",
+  "body": "Opt-in, kept in memory only, never storing what password managers mark as private."
+ },
+ {
+  "title": "Your own web searches",
+  "body": "Add prefixes with a URL template in settings, like Flow Launcher."
+ },
+ {
+  "title": "Test matrix: sleep and wake, several monitors, mixed scaling, low memory",
+  "body": "Rendering at 100, 120, 144 and 192 DPI is tested. Real monitors, sleep and wake, and low memory are not tested automatically yet."
+ },
+ {
+  "title": "Sign the exe",
+  "body": "Windows SmartScreen warns about unsigned downloads. A certificate costs money, so this waits for the owner's decision. Until then every release has SHA-256 checksums and a GitHub build attestation."
+ }
+]

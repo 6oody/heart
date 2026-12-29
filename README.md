@@ -33,9 +33,14 @@ liquid-glass panel that floats over your desktop.
 
 ## Install
 
-1. Put `heart.exe` in a folder of your own and start it. It stays in the tray.
-2. For file search, type `settings`, choose **File Search** and press Enter. Windows asks once for
-   permission to install the Heart search service.
+1. Download `Heart-Setup.exe` from the [latest release](https://github.com/6oody/heart/releases/latest)
+   and open it. It installs for your account only and needs no administrator rights. Windows may warn
+   that the file is unsigned; the release page lists its SHA-256 checksum, and
+   `gh attestation verify Heart-Setup.exe -R 6oody/heart` proves it was built from this repository.
+2. For file search, press Home, type `settings`, choose **File Search** and press Enter. Windows asks once
+   for permission to install the Heart search service.
+
+Uninstall from Windows' list of installed apps. Your settings and recent items stay in `%APPDATA%\Heart`.
 
 Heart checks GitHub for a new version once a day (turn it off in settings). An update is installed
 only when you choose it, and only if its size and SHA-256 match the release and it passes its own

@@ -14,6 +14,7 @@ pub const JOB_PREVIEW: u32 = 0x8503u32
 pub const JOB_APPS: u32 = 0x8504u32
 pub const JOB_UPDATE_CHECK: u32 = 0x8505u32
 pub const JOB_UPDATE_GET: u32 = 0x8506u32
+pub const JOB_RUN: u32 = 0x8507u32
 
 // Answers, in the range the window hands on as Event.Work.
 pub const GOT_SEARCH: u32 = 0x8420u32
@@ -23,6 +24,7 @@ pub const GOT_FACTS: u32 = 0x8423u32
 pub const GOT_APPS: u32 = 0x8424u32
 pub const GOT_RELEASE: u32 = 0x8425u32
 pub const GOT_UPDATE: u32 = 0x8426u32
+pub const GOT_RUN: u32 = 0x8427u32
 
 pub shareable extern service Threads {
     @c_symbol("heart_worker") fn worker() -> std.ffi.CFn<fn(u64) -> u32>;
@@ -66,12 +68,14 @@ pub fn unpack_text(at: u64) -> str needs { Threads } {
     std.text.from_utf8(unpack(at)) catch { std.Malformed { .. } => "" }
 }
 
-/// The three threads' ids; each starts on its first job.
+/// The threads' ids; each starts on its first job.
 pub struct Crew {
     pub window: u64 = 0u64
     files: u32 = 0u32
     looks: u32 = 0u32
     slow: u32 = 0u32
+    // Starting programs: some take seconds, and the panel must close at once.
+    starts: u32 = 0u32
 }
 
 fn start(window: u64) -> u32 needs { Threads } {
@@ -100,6 +104,9 @@ pub fn Crew.ask(mut c: Crew, job: u32, w: u64, data: str) needs { Threads } {
     } else if job == JOB_ICON || job == JOB_PREVIEW {
         if c.looks == 0u32 { c.looks = start(c.window) }
         c.looks
+    } else if job == JOB_RUN {
+        if c.starts == 0u32 { c.starts = start(c.window) }
+        c.starts
     } else {
         if c.slow == 0u32 { c.slow = start(c.window) }
         c.slow
@@ -121,7 +128,7 @@ fn on_worker(window: u64) -> u32 {
         // MSG: window, message u32, wParam, lParam.
         while Threads.next(mut msg, 0u64, 0u32, 0u32) > 0i32 {
             let job = (msg[1] & 0xffffffffu64).to_u32()
-            if job < JOB_SEARCH || job > JOB_UPDATE_GET { continue }
+            if job < JOB_SEARCH || job > JOB_RUN { continue }
             if job == JOB_SEARCH || job == JOB_PREVIEW {
                 // Only the newest search or preview matters.
                 let newer: [u64; 6] = [0u64; 6]
@@ -185,6 +192,20 @@ fn work(window: u64, job: u32, w: u64, data: str)
             out.push_str("$kind\t${a.name.replace("\t", " ")}\t${a.aumid_or_path}\t${a.shell_id}\n")
         }
         give(window, GOT_APPS, w, out.view_of())
+    } else if job == JOB_RUN {
+        // "how\ntitle\ntarget"; the answer is what to tell the person, or "".
+        let f = data.split("\n")
+        if f.len() == 3u64 {
+            let target = f[2u64]
+            let ok = match f[0u64] {
+                "admin" => { let _ = heimdall_blood.win_apps.launch_admin(target); true },
+                "reveal" => heimdall_blood.win_apps.reveal(target) || heimdall_blood.win_apps.launch(target),
+                "properties" => heimdall_blood.win_sys.open_with_verb(target, "properties"),
+                "service" => heimdall_blood.win_apps.elevated_and_wait(target, "--install-service", 300000u32) == .Some(0u32),
+                _ => heimdall_blood.win_apps.launch(target),
+            }
+            give(window, GOT_RUN, w, std.bytes.of_str(if ok { "" } else { f[1u64] }).view_of())
+        }
     } else if job == JOB_UPDATE_CHECK {
         let json = heimdall_blood.win_sys.github_latest_release_json() ?? ""
         give(window, GOT_RELEASE, w, std.bytes.of_str(json).view_of())
