@@ -66,6 +66,8 @@ After changing `app/glass.hlsl`, run `python tools/compile_shader.py`. See `HAND
 - **Heimdall**: Heart began as a port of [Heimdall](https://github.com/Kryzern/Heimdall) by Ethan
   Dsouza (Kryzern), MIT License. The liquid-glass shader (`glass.hlsl`) and the launcher design come
   from it; its copyright and permission notices are kept.
+- **Inter** by The Inter Project Authors, SIL Open Font License 1.1 (`OFL-Inter.txt`). Heart carries
+  three cuts of it.
 - **Logo**: drawn by the owner of this repository. Version 0.1.0 used the anatomical heart from
   Microsoft's Fluent Emoji (MIT, see `NOTICE-fluent-emoji.txt`).
 

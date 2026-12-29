@@ -124,6 +124,11 @@ namespace heimdall_blood.win_window
 
 // ---- Win32 constants -------------------------------------------------------
 const CLASS_NAME: str = "HeartWindow"
+// The same names as UTF-16 for the keyboard hook, which may not allocate. A
+// test keeps them equal: when they drifted apart the hotkey did nothing.
+const CLASS_UNITS: [u16; 12] = [72u16, 101u16, 97u16, 114u16, 116u16, 87u16, 105u16, 110u16, 100u16, 111u16, 119u16, 0u16]
+pub const TRIAL_CLASS: str = "HeartTrial"
+const TRIAL_UNITS: [u16; 11] = [72u16, 101u16, 97u16, 114u16, 116u16, 84u16, 114u16, 105u16, 97u16, 108u16, 0u16]
 const MUTEX_NAME: str = "Local\\Heart.Launcher"
 const WM_DESTROY: u32 = 0x0002u32
 const WM_ACTIVATE: u32 = 0x0006u32
@@ -223,6 +228,16 @@ struct Msg {
 
 pub shareable extern service WinWindow {
     @c_symbol("heimdall_window_proc") fn window_proc() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>;
+    @c_symbol("heart_hook_thread") fn hook_thread() -> std.ffi.CFn<fn(u64) -> u32>;
+    fn create_thread(security: u64, stack: u64, entry: u64, param: u64, flags: u32, mut id: u32) -> u64 = "CreateThread";
+    fn thread_priority(h: u64, level: i32) -> i32 = "SetThreadPriority";
+    fn get_message(mut m: Msg, h: u64, low: u32, high: u32) -> i32 = "GetMessageW";
+    fn async_key(vk: i32) -> i16 = "GetAsyncKeyState";
+    fn process_id() -> u32 = "GetCurrentProcessId";
+    fn window_process(h: u64, @ptr mut id: [u32]) -> u32 = "GetWindowThreadProcessId";
+    fn add_font(@ptr data: [u8], n: u32, reserved: u64, mut count: u32) -> u64 = "AddFontMemResourceEx";
+    fn gdi_flush() -> i32 = "GdiFlush";
+    fn metric(which: i32) -> i32 = "GetSystemMetrics";
     @c_symbol("heimdall_keyboard_hook") fn keyboard_hook() -> std.ffi.CFn<fn(i32, u64, i64) -> i64>;
 
     // Window class / creation / state.
@@ -251,14 +266,12 @@ pub shareable extern service WinWindow {
     fn register_message(@ptr name: [u16]) -> u32 = "RegisterWindowMessageW";
     fn set_timer(h: u64, id: u64, ms: u32, proc: u64) -> u64 = "SetTimer";
     fn update_layered(h: u64, dc: u64, @ptr dst: [i32], @ptr size: [i32], mem: u64, @ptr src: [i32], key: u32, @ptr blend: [u8], flags: u32) -> i32 = "UpdateLayeredWindow";
-    fn caret_blink_time() -> u32 = "GetCaretBlinkTime";
     fn kill_timer(h: u64, id: u64) -> i32 = "KillTimer";
 
     // Hotkeys and the low-level keyboard hook.
     fn register_hotkey(h: u64, id: i32, mods: u32, vk: u32) -> i32 = "RegisterHotKey";
     fn unregister_hotkey(h: u64, id: i32) -> i32 = "UnregisterHotKey";
     fn set_hook(kind: i32, proc: std.ffi.CFn<fn(i32, u64, i64) -> i64>, instance: u64, thread: u32) -> u64 = "SetWindowsHookExW";
-    fn unhook(hook: u64) -> i32 = "UnhookWindowsHookEx";
     fn call_next_hook(hook: u64, code: i32, w: u64, l: i64) -> i64 = "CallNextHookEx";
     fn send_input(n: u32, @ptr inputs: [u64], size: i32) -> u32 = "SendInput";
     fn key_state(vk: i32) -> i16 = "GetKeyState";
@@ -385,6 +398,15 @@ pub enum Event {
     Quit
 }
 
+// Text is drawn this many times larger and averaged down. GDI's own small
+// sizes snap letters to whole pixels; this keeps their true shapes and
+// spacing, as macOS does.
+const FINE: i32 = 4i32
+
+// Coverage of one drawn string; `pad` px of room on each side.
+struct Mask { w: i32 = 0i32, h: i32 = 0i32, a: Vec<u8> = [] }
+const MASK_PAD: i32 = 2i32
+
 struct FontSlot {
     face: str = ""
     px: i32 = 0i32
@@ -400,7 +422,7 @@ pub struct Window {
     pub startup_checked: bool = false
     tray_on: bool = false
     icon: u64 = 0u64
-    hook: u64 = 0u64
+    small_icon: u64 = 0u64
     state: u64 = 0u64
     back_dc: u64 = 0u64
     back_bitmap: u64 = 0u64
@@ -409,6 +431,19 @@ pub struct Window {
     back_h: i32 = 0i32
     font: u64 = 0u64
     fonts: Vec<FontSlot> = []
+    masks: Vec<Mask> = []
+    mask_at: Map<str, u64> = Map.new()
+    ink_dc: u64 = 0u64
+    ink_bitmap: u64 = 0u64
+    ink_old: u64 = 0u64
+    ink_bits: u64 = 0u64
+    ink_w: i32 = 0i32
+    ink_h: i32 = 0i32
+    caret_x: i32 = 0i32
+    caret_y: i32 = 0i32
+    caret_w: i32 = 0i32
+    caret_h: i32 = 0i32
+    caret_level: i32 = 0i32
     pending_high: u32 = 0u32
     dip_w: i32 = 0i32
     dip_h: i32 = 0i32
@@ -495,7 +530,9 @@ pub struct Window {
 // 2 Win down time, 3 Win chord dirty, 4 Win-down injected, 5 Ctrl vk held,
 // 6 Ctrl down time, 7 Ctrl chord dirty, 8 last clean Ctrl tap-up time,
 // 9 single-key vk, 10 single key currently held (swallowed down seen).
-const STATE_BYTES: u64 = 88u64
+// Slot 11: also accept simulated keys (trial runs only); 12: hook installed,
+// 1 yes, 2 no.
+const STATE_BYTES: u64 = 104u64
 
 fn wide(t: str) -> Vec<u16> { std.sys.utf8_to_utf16_nul(t) }
 
@@ -571,6 +608,31 @@ fn on_window_message(h: u64, m: u32, w: u64, l: i64) -> i64 needs { WinWindow } 
     WinWindow.default_proc(h, m, w, l)
 }
 
+// This process's launcher window (a trial run and an installed Heart each
+// have a hook, and each must find its own). No allocation.
+fn own_window() -> u64 needs { WinWindow } {
+    let me = WinWindow.process_id()
+    let id: [u32; 1] = [0u32]
+    let h = WinWindow.find_window(CLASS_UNITS, 0u64)
+    if h != 0u64 { let _ = WinWindow.window_process(h, mut id); if id[0] == me { return h } }
+    h = WinWindow.find_window(TRIAL_UNITS, 0u64)
+    if h != 0u64 { let _ = WinWindow.window_process(h, mut id); if id[0] == me { return h } }
+    0u64
+}
+
+// The hook has a thread to itself. Windows delivers every keystroke of the PC
+// through it and drops hooks that answer late, so drawing, searching or
+// sleeping must never hold it up.
+@c_fn("heart_hook_thread")
+fn on_hook_thread(window: u64) -> u32 needs { WinWindow } {
+    let state = WinWindow.get_window_long(window, GWLP_USERDATA).to_u64()
+    let hook = WinWindow.set_hook(WH_KEYBOARD_LL, WinWindow.keyboard_hook(), WinWindow.module(0u64), 0u32)
+    state_set(state, 12u64, if hook != 0u64 { 1u64 } else { 2u64 })
+    let msg = Msg {}
+    while hook != 0u64 && WinWindow.get_message(mut msg, 0u64, 0u32, 0u32) > 0i32 {}
+    0u32
+}
+
 /// WH_KEYBOARD_LL proc for bare-Win / double-Ctrl. Must stay fast: Windows
 /// silently drops slow low-level hooks. Bare Win is swallowed on the way
 /// down; if another key joins (a real Win+shortcut chord) the Win-down is
@@ -586,13 +648,11 @@ fn on_keyboard_hook(code: i32, w: u64, l: i64) -> i64 needs { WinWindow } {
     let vk = kb[0]
     let flags = kb[2]
     let time = kb[3]
-    if (flags & LLKHF_INJECTED) != 0u32 { return WinWindow.call_next_hook(0u64, code, w, l) }
-    // Stack array, no allocation: this runs on every keystroke system-wide.
-    let class_name: [u16; 20] = [72u16, 101u16, 105u16, 109u16, 100u16, 97u16, 108u16, 108u16, 66u16, 108u16, 111u16, 111u16, 100u16, 87u16, 105u16, 110u16, 100u16, 111u16, 119u16, 0u16]
-    let h = WinWindow.find_window(class_name, 0u64)
+    let h = own_window()
     if h == 0u64 { return WinWindow.call_next_hook(0u64, code, w, l) }
     let state = WinWindow.get_window_long(h, GWLP_USERDATA).to_u64()
     if state == 0u64 { return WinWindow.call_next_hook(0u64, code, w, l) }
+    if (flags & LLKHF_INJECTED) != 0u32 && state_get(state, 11u64) == 0u64 { return WinWindow.call_next_hook(0u64, code, w, l) }
     let mode = state_get(state, 0u64)
     let down = w == WM_KEYDOWN.to_u64() || w == WM_SYSKEYDOWN.to_u64()
     let up = w == WM_KEYUP.to_u64() || w == WM_SYSKEYUP.to_u64()
@@ -665,11 +725,11 @@ fn on_keyboard_hook(code: i32, w: u64, l: i64) -> i64 needs { WinWindow } {
             && (target != VK_HOME || (flags & LLKHF_EXTENDED) != 0u32) {
             if down {
                 if state_get(state, 10u64) != 0u64 { return 1i64 }
-                let mods_held = WinWindow.key_state(VK_SHIFT) < 0i16
-                    || WinWindow.key_state(VK_CONTROL) < 0i16
-                    || WinWindow.key_state(VK_MENU) < 0i16
-                    || WinWindow.key_state(VK_LWIN.to_i32()) < 0i16
-                    || WinWindow.key_state(VK_RWIN.to_i32()) < 0i16
+                let mods_held = WinWindow.async_key(VK_SHIFT) < 0i16
+                    || WinWindow.async_key(VK_CONTROL) < 0i16
+                    || WinWindow.async_key(VK_MENU) < 0i16
+                    || WinWindow.async_key(VK_LWIN.to_i32()) < 0i16
+                    || WinWindow.async_key(VK_RWIN.to_i32()) < 0i16
                 if mods_held { return WinWindow.call_next_hook(0u64, code, w, l) }
                 state_set(state, 10u64, 1u64)
                 let _ = WinWindow.post_message(h, APP_HOOK_HOTKEY, 0u64, 0i64)
@@ -729,7 +789,12 @@ pub fn create_as(class_name: str, width: i32, height: i32) -> Window needs { Win
     // Layered is switched on only if GPU init/swapchain fails (fallback).
     // WS_POPUP only; width/height are DIPs, place() makes them physical.
     let hwnd = WinWindow.create_window(0x200088u32, wide(class_name).view_of(), wide("Heart").view_of(), 0x80000000u32, 0i32, 0i32, width, height, 0u64, 0u64, instance, 0u64)
-    let w = Window { hwnd, width, height, icon: tray_icon }
+    // SM_CXSMICON = 49: the tray's own size, so Windows does not shrink a
+    // larger picture.
+    let side = std.num.max(WinWindow.metric(49i32), 16i32)
+    let small = WinWindow.load_image(instance, 1u64, 1u32, side, side, 0u32)
+    let w = Window { hwnd, width, height, icon: tray_icon, small_icon: if small != 0u64 { small } else { tray_icon } }
+    load_fonts()
     w.dip_w = width
     w.dip_h = height
     if hwnd == 0u64 { return w }
@@ -752,7 +817,6 @@ fn dpi_of(hwnd: u64) -> u32 needs { WinWindow } {
 pub fn Window.destroy(mut w: Window) needs { WinWindow, heimdall_blood.win_apps.WinApps } {
     if w.hwnd == 0u64 { return }
     let _ = WinWindow.unregister_hotkey(w.hwnd, HOTKEY_ID)
-    if w.hook != 0u64 { let _ = WinWindow.unhook(w.hook); w.hook = 0u64 }
     if w.tray_on { let _ = w.set_tray(false) }
     w.free_surfaces()
     w.gpu_teardown()
@@ -911,7 +975,6 @@ pub fn Window.set_backdrop(mut w: Window, backdrop: u32) -> bool needs { WinWind
 pub fn Window.set_hotkey_mode(mut w: Window, mode: HotkeyMode, mods: u32, vk: u32) -> bool needs { WinWindow } {
     if w.hwnd == 0u64 { return false }
     let _ = WinWindow.unregister_hotkey(w.hwnd, HOTKEY_ID)
-    if w.hook != 0u64 { let _ = WinWindow.unhook(w.hook); w.hook = 0u64 }
     if w.state != 0u64 {
         state_set(w.state, 0u64, match mode { .Combo => 0u64, .BareWin => 1u64, .DoubleCtrl => 2u64, .SingleKey => 3u64 })
         state_set(w.state, 1u64, 0u64)
@@ -929,9 +992,24 @@ pub fn Window.set_hotkey_mode(mut w: Window, mode: HotkeyMode, mods: u32, vk: u3
 }
 
 fn Window.install_hook(mut w: Window) -> bool needs { WinWindow } {
-    w.hook = WinWindow.set_hook(WH_KEYBOARD_LL, WinWindow.keyboard_hook(), WinWindow.module(0u64), 0u32)
-    w.hook != 0u64
+    if w.state == 0u64 { return false }
+    // One thread for the life of the process; a new binding only changes slots.
+    if state_get(w.state, 12u64) == 1u64 { return true }
+    let id: u32 = 0u32
+    let thread = WinWindow.create_thread(0u64, 0u64, WinWindow.hook_thread().raw(), w.hwnd, 0u32, mut id)
+    if thread == 0u64 { return false }
+    // THREAD_PRIORITY_HIGHEST
+    let _ = WinWindow.thread_priority(thread, 2i32)
+    let _ = WinWindow.close_handle(thread)
+    for _ in 0u64..200u64 {
+        if state_get(w.state, 12u64) != 0u64 { break }
+        WinWindow.sleep(10u32)
+    }
+    state_get(w.state, 12u64) == 1u64
 }
+
+/// Trial runs: let simulated keys reach the hook, to test the real path.
+pub fn Window.accept_simulated_keys(w: Window) needs { WinWindow } { state_set(w.state, 11u64, 1u64) }
 
 // ---- Tray ------------------------------------------------------------------
 
@@ -961,7 +1039,7 @@ fn tray_data(w: Window, flags: u32) -> Vec<u8> {
     put32(mut data, 16u64, 1u32)
     put32(mut data, 20u64, flags)
     put32(mut data, 24u64, APP_TRAY)
-    put64(mut data, 32u64, w.icon)
+    put64(mut data, 32u64, w.small_icon)
     data
 }
 
@@ -1169,6 +1247,15 @@ pub fn Window.draw_line(mut w: Window, x0: i32, y0: i32, x1: i32, y1: i32, colou
     let _ = WinWindow.delete_object(pen)
 }
 
+/// Fonts Heart carries itself (see tools/make_fonts.py), for this process only.
+fn load_fonts() needs { WinWindow } {
+    for text in [heimdall_blood.fonts.DISPLAY, heimdall_blood.fonts.TEXT, heimdall_blood.fonts.BOLD] {
+        let data: Vec<u8> = heimdall_blood.b64.decode(text) ?? []
+        let n: u32 = 0u32
+        if data.len() > 0u64 { let _ = WinWindow.add_font(data.view_of(), data.len().to_u32(), 0u64, mut n) }
+    }
+}
+
 /// Select the font used by draw_text/measure_text. `px` is the em height in
 /// physical pixels; weight 400 = normal, 600 = semibold. `role` is "icons",
 /// "display" or "text": the closest installed match to San Francisco wins
@@ -1190,15 +1277,17 @@ pub fn Window.set_font(mut w: Window, px: i32, weight: i32, role: str) needs { W
     } else if role == "mono" {
         ["SF Mono", "Cascadia Mono", "Consolas"]
     } else if role == "display" {
-        ["SF Pro Display", "Inter Display", "Inter", "Segoe UI Variable Display", "Segoe UI"]
+        ["SF Pro Display", "Heart Display", "Segoe UI"]
+    } else if weight > 500i32 {
+        ["SF Pro Text", "Heart Text Semi", "Segoe UI Semibold"]
     } else {
-        ["SF Pro Text", "Inter", "Segoe UI Variable Text", "Segoe UI"]
+        ["SF Pro Text", "Heart Text", "Segoe UI"]
     }
     let handle: u64 = 0u64
     for face in faces {
         // DEFAULT_CHARSET, ANTIALIASED_QUALITY: grey edges like macOS;
         // ClearType's colour fringes cannot be composited over glass.
-        let made = WinWindow.create_font(0i32 - px, 0i32, 0i32, 0i32, weight, 0u32, 0u32, 0u32, 1u32, 0u32, 0u32, 4u32, 0u32, wide(face).view_of())
+        let made = WinWindow.create_font(0i32 - px * FINE, 0i32, 0i32, 0i32, if face.starts_with("SF ") { weight } else { 400i32 }, 0u32, 0u32, 0u32, 1u32, 0u32, 0u32, 4u32, 0u32, wide(face).view_of())
         let old = WinWindow.select_object(w.back_dc, made)
         let got: Vec<u16> = Vec.filled(64u64, 0u16)
         let n = WinWindow.text_face(w.back_dc, 64i32, mut got)
@@ -1220,15 +1309,122 @@ pub fn Window.measure_text(mut w: Window, text: str) -> (i32, i32) needs { WinWi
     let units = wide(text)
     let size: [i32; 2] = [0i32, 0i32]
     let _ = WinWindow.text_extent(w.back_dc, units.view_of(), (units.len() - 1u64).to_i32(), mut size)
-    (size[0], size[1])
+    ((size[0] + FINE / 2i32) / FINE, (size[1] + FINE / 2i32) / FINE)
 }
 
 pub fn Window.draw_text(mut w: Window, x: i32, y: i32, text: str, colour: u32) needs { WinWindow } {
     w.ensure_backbuffer()
-    if w.back_dc == 0u64 { return }
+    if w.back_bits == 0u64 || text.len() == 0u64 { return }
+    let key = "${w.font} $text"
+    let at: u64 = 0u64
+    match w.mask_at.lookup(key) {
+        .Some(i) => at = i,
+        .None => {
+            if w.masks.len() >= 600u64 { w.masks = []; w.mask_at = Map.new() }
+            at = w.masks.len()
+            w.masks.push(w.ink(text))
+            w.mask_at.insert(key, at)
+        },
+    }
+    let _ = WinWindow.gdi_flush()
+    let mw = w.masks[at].w
+    let mh = w.masks[at].h
+    let left = x - MASK_PAD
+    let from = std.num.max(0i32, 0i32 - left)
+    let to = std.num.min(mw, w.width - left)
+    if to <= from { return }
+    let n = (to - from).to_u64()
+    let cr = (colour & 255u32).to_i32()
+    let cg = ((colour >> 8u32) & 255u32).to_i32()
+    let cb = ((colour >> 16u32) & 255u32).to_i32()
+    if w.row_buf.len() < n { w.row_buf = Vec.filled(n, 0u32) }
+    let row: i32 = 0i32
+    while row < mh {
+        let yy = y + row
+        if yy >= 0i32 && yy < w.height {
+            let line = w.back_bits + ((yy * w.width + left + from) * 4i32).to_u64()
+            let _ = WinWindow.mem_read32(mut w.row_buf, line, n * 4u64)
+            let i: u64 = 0u64
+            while i < n {
+                let a = w.masks[at].a[(row * mw + from).to_u64() + i].to_i32()
+                if a > 0i32 {
+                    let d = w.row_buf[i]
+                    w.row_buf[i] = pack_px(chan(d, 16u32) + (cr - chan(d, 16u32)) * a / 255i32, chan(d, 8u32) + (cg - chan(d, 8u32)) * a / 255i32, chan(d, 0u32) + (cb - chan(d, 0u32)) * a / 255i32)
+                }
+                i += 1u64
+            }
+            let _ = WinWindow.mem_write32(line, w.row_buf.view_of(), n * 4u64)
+        }
+        row += 1i32
+    }
+}
+
+// Coverage of `text` in the current font: drawn FINE times larger in white on
+// black, each FINE x FINE block averaged.
+fn Window.ink(mut w: Window, text: str) -> Mask needs { WinWindow } {
     let units = wide(text)
-    let _ = WinWindow.set_text_colour(w.back_dc, colour)
-    let _ = WinWindow.text_out(w.back_dc, x, y, units.view_of(), (units.len() - 1u64).to_i32())
+    let n = (units.len() - 1u64).to_i32()
+    let size: [i32; 2] = [0i32, 0i32]
+    let _ = WinWindow.text_extent(w.back_dc, units.view_of(), n, mut size)
+    let mw = (size[0] + FINE - 1i32) / FINE + MASK_PAD * 2i32
+    let mh = (size[1] + FINE - 1i32) / FINE
+    if mw <= 0i32 || mh <= 0i32 || mw > 4096i32 || mh > 512i32 { return Mask {} }
+    let bw = mw * FINE
+    let bh = mh * FINE
+    if w.ink_dc == 0u64 || w.ink_w < bw || w.ink_h < bh {
+        w.free_ink()
+        let dc = WinWindow.get_dc(0u64)
+        w.ink_dc = WinWindow.memory_dc(dc)
+        let iw = std.num.max(bw, 1024i32)
+        let ih = std.num.max(bh, 160i32)
+        let header: [u32; 11] = [40u32, iw.to_u32(), 0u32.wrapping_sub(ih.to_u32()), 2097153u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+        let bits: [u64; 1] = [0u64]
+        w.ink_bitmap = WinWindow.dib_section(dc, header, 0u32, mut bits, 0u64, 0u32)
+        let _ = WinWindow.release_dc(0u64, dc)
+        if w.ink_bitmap == 0u64 { let _ = WinWindow.delete_dc(w.ink_dc); w.ink_dc = 0u64; return Mask {} }
+        w.ink_bits = bits[0]
+        w.ink_old = WinWindow.select_object(w.ink_dc, w.ink_bitmap)
+        w.ink_w = iw
+        w.ink_h = ih
+        let _ = WinWindow.set_bk_mode(w.ink_dc, 1i32)
+        let _ = WinWindow.set_text_colour(w.ink_dc, 0xffffffu32)
+    }
+    let old = WinWindow.select_object(w.ink_dc, w.font)
+    // BLACKNESS
+    let _ = WinWindow.pat_blt(w.ink_dc, 0i32, 0i32, bw, bh, 0x42u32)
+    let _ = WinWindow.text_out(w.ink_dc, MASK_PAD * FINE, 0i32, units.view_of(), n)
+    let _ = WinWindow.gdi_flush()
+    let _ = WinWindow.select_object(w.ink_dc, old)
+    let sums: Vec<u32> = Vec.filled(mw.to_u64(), 0u32)
+    let line: Vec<u32> = Vec.filled(bw.to_u64(), 0u32)
+    let out: Vec<u8> = Vec.with_capacity<u8>((mw * mh).to_u64())
+    let row: i32 = 0i32
+    while row < mh {
+        for i in 0u64..mw.to_u64() { sums[i] = 0u32 }
+        let k: i32 = 0i32
+        while k < FINE {
+            let _ = WinWindow.mem_read32(mut line, w.ink_bits + (((row * FINE + k) * w.ink_w) * 4i32).to_u64(), (bw * 4i32).to_u64())
+            let i: u64 = 0u64
+            while i < line.len() { sums[i / FINE.to_u64()] += line[i] & 255u32; i += 1u64 }
+            k += 1i32
+        }
+        for s in sums {
+            // A touch more weight at the edges, like macOS font smoothing.
+            let a = s / (FINE * FINE).to_u32()
+            out.push(std.num.min(255u32, a + a * (255u32 - a) / 1100u32).to_u8())
+        }
+        row += 1i32
+    }
+    Mask { w: mw, h: mh, a: move out }
+}
+
+fn Window.free_ink(mut w: Window) needs { WinWindow } {
+    if w.ink_dc == 0u64 { return }
+    let _ = WinWindow.select_object(w.ink_dc, w.ink_old)
+    let _ = WinWindow.delete_object(w.ink_bitmap)
+    let _ = WinWindow.delete_dc(w.ink_dc)
+    w.ink_dc = 0u64
+    w.ink_bits = 0u64
 }
 
 fn Window.analyse(mut w: Window, units: Vec<u16>) -> u64 needs { WinWindow } {
@@ -1250,7 +1446,7 @@ pub fn Window.caret_px(mut w: Window, text: str, at: u64) -> i32 needs { WinWind
     let _ = if unit == 0i32 { WinWindow.script_x(run, 0i32, 0i32, mut x) } else { WinWindow.script_x(run, unit - 1i32, 1i32, mut x) }
     let hold: [u64; 1] = [run]
     let _ = WinWindow.script_free(mut hold)
-    if units.len() == 0u64 { 0i32 } else { x[0] }
+    if units.len() == 0u64 { 0i32 } else { (x[0] + FINE / 2i32) / FINE }
 }
 
 /// Byte offset of the caret nearest to `px`.
@@ -1261,7 +1457,7 @@ pub fn Window.byte_at_px(mut w: Window, text: str, px: i32) -> u64 needs { WinWi
     if run == 0u64 { return 0u64 }
     let unit: [i32; 1] = [0i32]
     let trailing: [i32; 1] = [0i32]
-    let _ = WinWindow.script_unit(run, px, mut unit, mut trailing)
+    let _ = WinWindow.script_unit(run, px * FINE, mut unit, mut trailing)
     let hold: [u64; 1] = [run]
     let _ = WinWindow.script_free(mut hold)
     let want = unit[0] + trailing[0]
@@ -1278,6 +1474,7 @@ pub fn Window.byte_at_px(mut w: Window, text: str, px: i32) -> u64 needs { WinWi
 pub fn Window.draw_pixels(mut w: Window, px: [u32], pw: i32, ph: i32, x: i32, y: i32) needs { WinWindow } {
     w.ensure_backbuffer()
     if w.back_bits == 0u64 || pw <= 0i32 || ph <= 0i32 || px.len() < (pw * ph).to_u64() || x < 0i32 || x + pw > w.width { return }
+    let _ = WinWindow.gdi_flush()
     w.icon_rects.push(x)
     w.icon_rects.push(y)
     w.icon_rects.push(pw)
@@ -1313,11 +1510,6 @@ pub fn Window.blit_pixels(mut w: Window, px: [u32], pw: i32, ph: i32, x: i32, y:
     if px.len() < (pw * ph).to_u64() { return }
     let header: [u32; 11] = [40u32, pw.to_u32(), 0u32.wrapping_sub(ph.to_u32()), 2097153u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
     let _ = WinWindow.set_dibits(w.back_dc, x, y, pw.to_u32(), ph.to_u32(), 0i32, 0i32, 0u32, ph.to_u32(), px, header, 0u32)
-}
-
-pub fn caret_blink_ms() -> u32 needs { WinWindow } {
-    let ms = WinWindow.caret_blink_time()
-    if ms < 530u32 || ms > 5000u32 { 530u32 } else { ms }
 }
 
 /// Alpha mask for the panel+shadow, built once per geometry/theme.
@@ -1410,11 +1602,11 @@ pub fn Window.restore_rect(mut w: Window, x: i32, y: i32, rw: i32, rh: i32) need
 /// translucent over the live desktop, content pixels stay opaque.
 pub fn Window.present(mut w: Window) needs { WinWindow, heimdall_blood.win_apps.WinApps } {
     w.ensure_backbuffer()
-    if w.gpu_present() { return }
+    if w.gpu_present(true) { return }
     if w.gpu_state == 2i32 && w.base_solid {
         // Device lost (driver reset, GPU removed): one fresh device.
         w.gpu_teardown()
-        if w.gpu_present() { return }
+        if w.gpu_present(true) { return }
     }
     // GPU failed at present time: layered CPU surface is the fallback
     // (solid-base content still renders readably through it).
@@ -1941,6 +2133,23 @@ pub fn Window.base_colour(w: Window, light: bool) -> u32 {
     rgb(chan(w.base_px, 16u32).to_u32(), chan(w.base_px, 8u32).to_u32(), chan(w.base_px, 0u32).to_u32())
 }
 
+/// Where the caret is (width 0 = none) and how visible, 0..1000.
+pub fn Window.set_caret(mut w: Window, x: i32, y: i32, width: i32, height: i32) {
+    w.caret_x = x
+    w.caret_y = y
+    w.caret_w = width
+    w.caret_h = height
+}
+
+pub fn Window.set_caret_level(mut w: Window, level: i32) { w.caret_level = clamp_i(level, 0i32, 1000i32) }
+
+/// Show the same frame with another caret level: no drawing, no upload.
+pub fn Window.present_caret(mut w: Window, level: i32) needs { WinWindow, heimdall_blood.win_apps.WinApps } {
+    if w.caret_level == level || w.caret_w == 0i32 || w.gpu_state != 2i32 || !w.base_solid { return }
+    w.set_caret_level(level)
+    let _ = w.gpu_present(false)
+}
+
 /// Top of the scrolling list (px): rows above it hide under the search bar.
 pub fn Window.set_list_top(mut w: Window, y: i32) { w.list_top = y }
 
@@ -2092,6 +2301,9 @@ pub fn Window.dump_bmp(mut w: Window, path: str) -> bool needs { WinWindow } {
 /// Free every frame-sized buffer and GDI surface (hide path). They cost
 /// about a millisecond to make again and several MB to keep.
 pub fn Window.free_surfaces(mut w: Window) needs { WinWindow } {
+    w.free_ink()
+    w.masks = []
+    w.mask_at = Map.new()
     for slot in w.fonts { let _ = WinWindow.delete_object(slot.handle) }
     if w.back_dc != 0u64 {
         let _ = WinWindow.select_object(w.back_dc, w.back_old)
@@ -2254,8 +2466,8 @@ fn Window.gpu_init(mut w: Window) -> bool needs { WinWindow, heimdall_blood.win_
     if !ok_vs || !ok_ps { w.gpu_fail = 13i32; return false }
     w.gpu_vs = vs[0]
     w.gpu_ps = ps[0]
-    // Constant buffer: 144 bytes dynamic.
-    let cbd: [u32; 6] = [144u32, 2u32, 4u32, 65536u32, 0u32, 0u32]
+    // Constant buffer: 160 bytes dynamic.
+    let cbd: [u32; 6] = [160u32, 2u32, 4u32, 65536u32, 0u32, 0u32]
     let cb: [u64; 1] = [0u64]
     if heimdall_blood.win_apps.WinApps.com_buffer(gpu_slot(w.gpu_device, 3u64), w.gpu_device, cbd, 0u64, mut cb) < 0i32 { w.gpu_fail = 14i32; return false }
     w.gpu_cb = cb[0]
@@ -2347,7 +2559,7 @@ pub fn Window.prewarm_gpu(mut w: Window) -> bool needs { WinWindow, heimdall_blo
     ok && w.gpu_swap != 0u64
 }
 
-fn Window.gpu_present(mut w: Window) -> bool needs { WinWindow, heimdall_blood.win_apps.WinApps } {
+fn Window.gpu_present(mut w: Window, upload: bool) -> bool needs { WinWindow, heimdall_blood.win_apps.WinApps } {
     if w.hwnd == 0u64 || w.back_bits == 0u64 || w.width <= 0i32 || w.height <= 0i32 { w.gpu_fail = 101i32; return false }
     if w.raw.len() != (w.width * w.height).to_u64() { w.gpu_fail = 102i32; return false }
     if !w.base_solid || !w.gpu_init() { w.gpu_fail = 103i32; return false }
@@ -2413,6 +2625,8 @@ fn Window.gpu_present(mut w: Window) -> bool needs { WinWindow, heimdall_blood.w
         w.gpu_content_srv = made.1
     }
     let n = (w.width * w.height).to_u64()
+    if upload {
+    let _ = WinWindow.gdi_flush()
     if w.present_frame.len() != n { w.present_frame = Vec.filled(n, 0u32) }
     let _ = WinWindow.mem_read32(mut w.present_frame, w.back_bits, n * 4u64)
     // Alpha byte 255 = icon pixel (kept opaque by the shader).
@@ -2435,6 +2649,7 @@ fn Window.gpu_present(mut w: Window) -> bool needs { WinWindow, heimdall_blood.w
         ir += 4u64
     }
     heimdall_blood.win_apps.WinApps.com_update(gpu_slot(w.gpu_ctx, 48u64), w.gpu_ctx, w.gpu_content_tex, 0u32, 0u64, w.present_frame.view_of(), (w.width * 4i32).to_u32(), 0u32)
+    }
     // GlassParams (original layout, 32 floats).
     let scale = w.dpi.to_f32() / 96.0f32
     let margin = w.glass_margin.to_f32()
@@ -2447,7 +2662,7 @@ fn Window.gpu_present(mut w: Window) -> bool needs { WinWindow, heimdall_blood.w
     let sw = (w.width.to_f32() - margin * 2.0f32) * zoom
     let sh = panel_h.to_f32() * zoom
     let light = w.glass_light
-    let params: [f32; 36] = [
+    let params: [f32; 40] = [
         w.width.to_f32(), w.height.to_f32(), scale, if light { 0.0f32 } else { 1.0f32 },
         sx, sy, sw, sh,
         w.sel_x.to_f32(), w.sel_y.to_f32(), w.sel_w.to_f32(), w.sel_h.to_f32(),
@@ -2459,11 +2674,12 @@ fn Window.gpu_present(mut w: Window) -> bool needs { WinWindow, heimdall_blood.w
         w.present_opacity.to_f32() / 1000.0f32,
         -0.0995f32, -0.995f32, 1.0f32, 26.0f32,
         w.width.to_f32(), w.height.to_f32(), 4.8f32, 1.0f32,
-        w.list_top.to_f32(), 0.45f32, 0.0f32, 0.0f32,
+        w.list_top.to_f32(), 0.45f32, w.caret_level.to_f32() / 1000.0f32, 0.0f32,
+        w.caret_x.to_f32(), w.caret_y.to_f32(), w.caret_w.to_f32(), w.caret_h.to_f32(),
     ]
     let mapped: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
     if heimdall_blood.win_apps.WinApps.com_map(gpu_slot(w.gpu_ctx, 14u64), w.gpu_ctx, w.gpu_cb, 0u32, 4u32, 0u32, mut mapped) < 0i32 { w.gpu_fail = 113i32; return false }
-    let _ = WinWindow.mem_writef(mapped[0], params, 144u64)
+    let _ = WinWindow.mem_writef(mapped[0], params, 160u64)
     heimdall_blood.win_apps.WinApps.com_unmap(gpu_slot(w.gpu_ctx, 15u64), w.gpu_ctx, w.gpu_cb, 0u32)
     let views: [u64; 1] = [w.gpu_rtv]
     heimdall_blood.win_apps.WinApps.com_om(gpu_slot(w.gpu_ctx, 33u64), w.gpu_ctx, 1u32, views, 0u64)
@@ -2566,4 +2782,23 @@ test "rgb packs COLORREF" {
 test "mouse coords sign-extend" {
     assert lo_i16(0xFFFEi64) == -2i32
     assert hi_i16(0x00030005i64) == 3i32
+}
+
+test "the hook looks for the window this app creates" {
+    let a = wide(CLASS_NAME)
+    let b = wide(TRIAL_CLASS)
+    assert a.len() == CLASS_UNITS.len() && b.len() == TRIAL_UNITS.len()
+    for i in 0u64..a.len() { assert a[i] == CLASS_UNITS[i] }
+    for i in 0u64..b.len() { assert b[i] == TRIAL_UNITS[i] }
+}
+
+test "the carried fonts load" {
+    provide { WinWindow } {
+        for text in [heimdall_blood.fonts.DISPLAY, heimdall_blood.fonts.TEXT, heimdall_blood.fonts.BOLD] {
+            let data: Vec<u8> = heimdall_blood.b64.decode(text) ?? []
+            let n: u32 = 0u32
+            assert WinWindow.add_font(data.view_of(), data.len().to_u32(), 0u64, mut n) != 0u64
+            assert n == 1u32
+        }
+    }
 }

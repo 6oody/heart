@@ -607,6 +607,165 @@ pub fn start_com() -> bool needs { WinApps } { WinApps.com_start(0u64, 6u32) >= 
 /// u32 and then premultiplied BGRA rows from the top; empty on failure.
 /// The calling thread must have COM started.
 pub fn picture(item: str, size: i32, icon_only: bool) -> Vec<u8> needs { WinApps } {
+    if icon_only { round_tile(best_icon(item, size)) } else { shell_picture(item, size, false) }
+}
+
+fn best_icon(item: str, size: i32) -> Vec<u8> needs { WinApps } {
+    // Icons: scale larger artwork down here, which keeps far more detail than
+    // the small versions programs ship. But some apps' large version is a tiny
+    // icon in an empty square, or another drawing: use the largest one that is
+    // the same picture as the shell's own small one.
+    let plain = shell_picture(item, size, true)
+    if plain.len() == 0u64 { return plain }
+    for side in [256i32, 128i32, 96i32, 64i32, 48i32] {
+        if side < size * 3i32 / 2i32 { break }
+        let big = shell_picture(item, side, true)
+        if big.len() <= 8u64 { continue }
+        let done = shrink(big.view_of(), size)
+        if done.len() == plain.len() && difference(done.view_of(), plain.view_of()) < SAME_PICTURE { return done }
+    }
+    plain
+}
+
+// Tiles that fill their square to the corners get the rounded corners app
+// icons have on macOS; other shapes stay as they are.
+fn round_tile(move data: Vec<u8>) -> Vec<u8> {
+    if data.len() < 8u64 { return data }
+    let n = std.bytes.load_u32_le(data.view_of(), 0u64).to_u64()
+    if n < 8u64 || data.len() != 8u64 + n * n * 4u64 { return data }
+    for corner in [0u64, n - 1u64, (n - 1u64) * n, n * n - 1u64] {
+        if data[8u64 + corner * 4u64 + 3u64] < 240u8 { return data }
+    }
+    let half = n.to_f64() / 2.0
+    let radius = n.to_f64() * 0.225
+    for y in 0u64..n {
+        for x in 0u64..n {
+            let dx = off_centre(x, half) - half + radius
+            let dy = off_centre(y, half) - half + radius
+            if dx <= 0.0 || dy <= 0.0 { continue }
+            let keep = std.num.clamp(radius - std.f64.sqrt(dx * dx + dy * dy) + 0.5, 0.0, 1.0)
+            for c in 0u64..4u64 {
+                let at = 8u64 + (y * n + x) * 4u64 + c
+                data[at] = (data[at].to_f64() * keep + 0.5).to_u8()
+            }
+        }
+    }
+    data
+}
+
+fn off_centre(i: u64, half: f64) -> f64 {
+    let v = i.to_f64() + 0.5 - half
+    if v < 0.0 { 0.0 - v } else { v }
+}
+
+// Mean difference (0..255) that sharper scaling alone stays under.
+const SAME_PICTURE: u64 = 17u64
+
+// Mean difference of two pictures over the pixels either one covers.
+fn difference(a: [u8], b: [u8]) -> u64 {
+    let sum: u64 = 0u64
+    let n: u64 = 0u64
+    let i: u64 = 8u64
+    while i + 3u64 < a.len() {
+        if a[i + 3u64] > 8u8 || b[i + 3u64] > 8u8 {
+            for c in 0u64..4u64 {
+                let x = a[i + c].to_u64()
+                let y = b[i + c].to_u64()
+                sum += if x > y { x - y } else { y - x }
+            }
+            n += 4u64
+        }
+        i += 4u64
+    }
+    if n == 0u64 { 0u64 } else { sum / n }
+}
+
+/// Development: how far each large version is from the small one, and the
+/// chosen picture (heart.exe icon <item> <file>).
+pub fn icon_report(item: str, size: i32) -> (str, Vec<u8>) needs { WinApps } {
+    let _ = start_com()
+    let plain = shell_picture(item, size, true)
+    let out = ""
+    for side in [256i32, 128i32, 96i32, 64i32, 48i32] {
+        let big = shell_picture(item, side, true)
+        let done: Vec<u8> = if big.len() > 8u64 { shrink(big.view_of(), size) } else { [] }
+        out = if done.len() == plain.len() && done.len() > 0u64 { "$out $side:${difference(done.view_of(), plain.view_of())}" } else { "$out $side:-" }
+    }
+    (out, picture(item, size, true))
+}
+
+// Scale premultiplied BGRA (behind an 8-byte width and height) to `size`
+// square with a Lanczos filter; empty when it is not a larger square.
+fn shrink(data: [u8], size: i32) -> Vec<u8> {
+    let w = std.bytes.load_u32_le(data, 0u64).to_u64()
+    let h = std.bytes.load_u32_le(data, 4u64).to_u64()
+    let n = size.to_u64()
+    if w != h || w <= n || data.len() < 8u64 + w * h * 4u64 { return [] }
+    let px = data[8u64..data.len()]
+    let weights = lanczos(w, n)
+    // Rows first, then columns; four channels as f32.
+    let mid: Vec<f32> = Vec.filled(n * h * 4u64, 0.0f32)
+    for y in 0u64..h {
+        for x in 0u64..n {
+            let part = weights[x]
+            for c in 0u64..4u64 {
+                let sum: f32 = 0.0f32
+                for k in 0u64..part.1.len() { sum += part.1[k] * px[(y * w + part.0 + k) * 4u64 + c].to_f32() }
+                mid[(y * n + x) * 4u64 + c] = sum
+            }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(n * n * 4u64 + 8u64)
+    out.push_u32_le(n.to_u32())
+    out.push_u32_le(n.to_u32())
+    for y in 0u64..n {
+        let part = weights[y]
+        for x in 0u64..n {
+            let v: [f32; 4] = [0.0f32; 4]
+            for k in 0u64..part.1.len() {
+                for c in 0u64..4u64 { v[c] = v[c] + part.1[k] * mid[((part.0 + k) * n + x) * 4u64 + c] }
+            }
+            let alpha = std.num.clamp(v[3], 0.0f32, 255.0f32)
+            // Premultiplied: no channel may exceed alpha.
+            for c in 0u64..3u64 { out.push_byte((std.num.clamp(v[c], 0.0f32, alpha) + 0.5f32).to_u8()) }
+            out.push_byte((alpha + 0.5f32).to_u8())
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// For each of `to` output pixels: first input pixel and the weights.
+fn lanczos(from: u64, to: u64) -> Vec<(u64, Vec<f32>)> {
+    let scale = from.to_f64() / to.to_f64()
+    let reach = scale * 3.0
+    let out: Vec<(u64, Vec<f32>)> = []
+    for i in 0u64..to {
+        let centre = (i.to_f64() + 0.5) * scale
+        let lo = if centre > reach { (centre - reach).to_u64() } else { 0u64 }
+        let hi = std.num.min(from, (centre + reach).to_u64() + 1u64)
+        let raw: Vec<f64> = []
+        let sum = 0.0
+        for k in lo..hi {
+            let v = window3((k.to_f64() + 0.5 - centre) / scale)
+            raw.push(v)
+            sum += v
+        }
+        let part: Vec<f32> = []
+        for v in raw { part.push((v / sum).to_f32()) }
+        out.push((lo, move part))
+    }
+    out
+}
+
+fn window3(x: f64) -> f64 {
+    let a = if x < 0.0 { 0.0 - x } else { x }
+    if a < 0.000001 { return 1.0 }
+    if a >= 3.0 { return 0.0 }
+    let p = 3.141592653589793 * a
+    3.0 * std.f64.sin(p) * std.f64.sin(p / 3.0) / (p * p)
+}
+
+fn shell_picture(item: str, size: i32, icon_only: bool) -> Vec<u8> needs { WinApps } {
     if item.len() == 0u64 { return [] }
     let found: [u64; 1] = [0u64]
     // IShellItemImageFactory
@@ -660,4 +819,40 @@ test "win_apps: base name and kind labels" {
     assert base_name("C:\\Windows\\explorer.exe") == "explorer.exe"
     assert base_name("explorer.exe") == "explorer.exe"
     assert kind_label(.Setting) == "setting"
+}
+
+test "win_apps: icons shrink cleanly" {
+    let big = std.bytes.Bytes.new()
+    big.push_u32_le(256u32)
+    big.push_u32_le(256u32)
+    for y in 0u64..256u64 { for x in 0u64..256u64 {
+        let on = x >= 16u64 && x < 240u64 && y >= 16u64 && y < 240u64
+        big.push_u32_le(if on { 0xff204080u32 } else { 0u32 })
+    } }
+    let small = shrink(big.view_of(), 32i32)
+    assert small.len() == 8u64 + 4096u64
+    let mid = 8u64 + (16u64 * 32u64 + 16u64) * 4u64
+    assert small[mid] == 0x80u8 && small[mid + 1u64] == 0x40u8 && small[mid + 2u64] == 0x20u8 && small[mid + 3u64] == 255u8
+    assert small[11u64] < 8u8
+    // A small icon in a large empty square is not the same picture.
+    let lost = std.bytes.Bytes.new()
+    lost.push_u32_le(256u32)
+    lost.push_u32_le(256u32)
+    for y in 0u64..256u64 { for x in 0u64..256u64 { lost.push_u32_le(if x < 48u64 && y < 48u64 { 0xff204080u32 } else { 0u32 }) } }
+    let tiny = shrink(lost.view_of(), 32i32)
+    assert difference(tiny.view_of(), small.view_of()) > SAME_PICTURE
+    assert difference(small.view_of(), small.view_of()) == 0u64
+}
+
+test "win_apps: square tiles get round corners" {
+    let tile = std.bytes.Bytes.new()
+    tile.push_u32_le(32u32)
+    tile.push_u32_le(32u32)
+    for _ in 0u64..1024u64 { tile.push_u32_le(0xff102030u32) }
+    let out = round_tile(std.bytes.Bytes.into_vec(move tile))
+    assert out[11u64] == 0u8
+    assert out[8u64 + 16u64 * 4u64 + 3u64] == 255u8
+    assert out[8u64 + (16u64 * 32u64 + 16u64) * 4u64 + 3u64] == 255u8
+    let open_ = round_tile(out.clone())
+    assert open_ == out
 }

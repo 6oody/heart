@@ -118,8 +118,8 @@ struct State {
     mouse_x: i32 = -1i32
     mouse_y: i32 = -1i32
     visible: bool = false
-    caret_on: bool = true
-    blink_count: u64 = 0u64
+    // The caret stays solid for a moment after this, then breathes.
+    caret_t0: u64 = 0u64
     suppress_space: bool = false
     status: str = ""
     light: bool = false
@@ -1622,12 +1622,27 @@ priv fn bar_of(mut w: heimdall_blood.win_window.Window, l: State) -> Bar
     }
 }
 
-priv fn draw_caret(mut w: heimdall_blood.win_window.Window, l: State, x: i32, colour: u32)
-    needs { heimdall_blood.win_window.WinWindow }
-{
-    if !l.caret_on { return }
-    let cw = font_px(w.dpi, 1500i32)
-    w.draw_rect(x, scaled(w.dpi, MARGIN + 14i32), if cw < 2i32 { 2i32 } else { cw }, scaled(w.dpi, 32i32), colour)
+// How visible the caret is `ms` after the last key, 0..1000, and how long that
+// stays true. Soft fades instead of a hard blink, like macOS.
+priv fn caret_level(ms: u64) -> (i32, u32) {
+    if ms < 700u64 { return (1000i32, (700u64 - ms).to_u32()) }
+    let t = (ms - 700u64) % 1240u64
+    if t < 220u64 { return (1000i32 - ease(t, 220u64), 15u32) }
+    if t < 500u64 { return (0i32, (500u64 - t).to_u32()) }
+    if t < 720u64 { return (ease(t - 500u64, 220u64), 15u32) }
+    (1000i32, (1240u64 - t).to_u32())
+}
+
+// Smooth step from 0 to 1000 over `span`.
+priv fn ease(t: u64, span: u64) -> i32 {
+    let x = t.to_f64() / span.to_f64()
+    (x * x * (3.0 - 2.0 * x) * 1000.0).to_i32()
+}
+
+priv fn place_caret(mut w: heimdall_blood.win_window.Window, l: State, x: i32) needs { heimdall_blood.win_window.WinWindow } {
+    let cw = std.num.max(2i32, font_px(w.dpi, 2000i32))
+    w.set_caret(x, scaled(w.dpi, MARGIN + 15i32), cw, scaled(w.dpi, 30i32))
+    w.set_caret_level(caret_level(heimdall_blood.win_window.tick_ms() - l.caret_t0).0)
 }
 
 priv fn text_colour(w: heimdall_blood.win_window.Window, light: bool) -> u32 {
@@ -1876,7 +1891,7 @@ priv fn render(mut w: heimdall_blood.win_window.Window, mut l: State)
         w.set_font(font_px(dpi, 26000i32), 400i32, "display")
         draw_mid(mut w, caret, bar_mid, clip_width(mut w, rest, room), faint)
     }
-    if bar.sel0 == bar.sel1 { draw_caret(mut w, l, caret, text) }
+    if bar.sel0 == bar.sel1 { place_caret(mut w, l, caret) } else { w.set_caret(0i32, 0i32, 0i32, 0i32) }
     w.present_anim(
         (l.op_x * 1000.0).to_i32(),
         (l.zoom_x * 1000.0).to_i32(),
@@ -1985,9 +2000,8 @@ priv fn show_window(mut w: heimdall_blood.win_window.Window, mut l: State)
     w.capture_glass(l.light)
     let t_capture = heimdall_blood.win_window.tick_ms()
     l.visible = true
-    l.caret_on = true
+    l.caret_t0 = heimdall_blood.win_window.tick_ms()
     w.kill_timer(GPU_TIMER)
-    w.set_timer(1u64, heimdall_blood.win_window.caret_blink_ms())
     l.focused = false
     l.op_x = 0.72
     l.op_v = 0.0
@@ -2020,7 +2034,6 @@ priv fn hide_window(mut w: heimdall_blood.win_window.Window, mut l: State)
     l.focused = false
     l.last_toggle = heimdall_blood.win_window.tick_ms()
     w.hide()
-    w.kill_timer(1u64)
     // Really give memory back instead of paging it out: emptying the working
     // set looked light but made the next open wait on the disk.
     trim_icons(mut l)
@@ -2694,7 +2707,7 @@ pub fn run() -> u8
     match heimdall_blood.win_sys.exe_path() { .Some(exe) => { let _ = heimdall_blood.win_index.delete_file("$exe.old.exe") }, .None => {} }
 
     let height = WINDOW_H
-    let w = heimdall_blood.win_window.create_as(if trial { "HeartTrial" } else { "HeartWindow" }, WIDTH + MARGIN * 2i32, height)
+    let w = heimdall_blood.win_window.create_as(if trial { heimdall_blood.win_window.TRIAL_CLASS } else { "HeartWindow" }, WIDTH + MARGIN * 2i32, height)
     if w.hwnd == 0u64 {
         print_line("heart: could not create the launcher window\n")
         return 1u8
@@ -2703,7 +2716,10 @@ pub fn run() -> u8
     let _ = w.set_corners(1u32)
     let _ = w.set_backdrop(1u32)
     let binding = ensure_home_config()
-    let hook_ok = trial || w.set_hotkey_mode(binding.0, binding.1, binding.2)
+    // A trial with --hook tests the real key path with simulated keys.
+    let with_hook = !trial || args.contains("--hook")
+    if trial && with_hook { w.accept_simulated_keys() }
+    let hook_ok = !with_hook || w.set_hotkey_mode(binding.0, binding.1, binding.2)
     log_line("hotkey Home hook_ok=$hook_ok hwnd=${w.hwnd}")
     if !hook_ok {
         l.status = "Home hotkey unavailable (hook failed?)"
@@ -2716,7 +2732,6 @@ pub fn run() -> u8
     let pw0 = heimdall_blood.win_window.tick_ms()
     let pw_ok = w.prewarm_gpu()
     log_line("prewarm gpu_ok=$pw_ok gpu=${w.gpu_state}/${w.gpu_fail} swap=${w.gpu_swap != 0u64} layered=${w.layered} ms=${heimdall_blood.win_window.tick_ms() - pw0}")
-    w.set_timer(1u64, heimdall_blood.win_window.caret_blink_ms())
 
     l.crew.window = w.hwnd
     l.now = heimdall_blood.win_index.unix_now()
@@ -2727,7 +2742,6 @@ pub fn run() -> u8
         show_window(mut w, mut l)
     }
     if !l.visible {
-        w.kill_timer(1u64)
         w.free_surfaces()
         w.gpu_idle()
         w.set_timer(GPU_TIMER, l.gpu_keep_ms)
@@ -2745,6 +2759,10 @@ pub fn run() -> u8
                 if l.visible && advance_anim(mut l) {
                     dirty = true
                     heimdall_blood.win_window.wait_input(8u32)
+                } else if l.visible {
+                    let c = caret_level(heimdall_blood.win_window.tick_ms() - l.caret_t0)
+                    w.present_caret(c.0)
+                    heimdall_blood.win_window.wait_input(c.1)
                 } else {
                     // Nothing moving: sleep until the next message (keys,
                     // the hotkey, the caret timer). No idle wakeups.
@@ -2761,10 +2779,11 @@ pub fn run() -> u8
                     show_window(mut w, mut l)
                 }
             },
-            .ShowRequested => show_window(mut w, mut l),
+            // One click on the tray icon arrives as several messages.
+            .ShowRequested => if !just_shown(l) { show_window(mut w, mut l) },
             .Tray(action) => match action {
-                .Open => show_window(mut w, mut l),
-                .Balloon => show_window(mut w, mut l),
+                .Open => if !just_shown(l) { show_window(mut w, mut l) },
+                .Balloon => if !just_shown(l) { show_window(mut w, mut l) },
                 .Settings => {
                     show_window(mut w, mut l)
                     outcome = open_settings(mut l)
@@ -2808,18 +2827,11 @@ pub fn run() -> u8
                 if id == GPU_TIMER {
                     w.kill_timer(GPU_TIMER)
                     if !l.visible { w.gpu_teardown(); let _ = std.mem.trim_heap() }
-                } else if l.visible && l.op_x >= 1.0 {
-                    l.caret_on = !l.caret_on
-                    l.blink_count += 1u64
-                    dirty = true
-                } else if l.visible {
-                    l.caret_on = !l.caret_on
                 }
             },
             .Key(key) => {
                 if l.visible {
-                    l.caret_on = true
-                    w.set_timer(1u64, heimdall_blood.win_window.caret_blink_ms())
+                    l.caret_t0 = heimdall_blood.win_window.tick_ms()
                     outcome = on_key(mut l, key)
                     dirty = true
                 }
@@ -2829,8 +2841,7 @@ pub fn run() -> u8
             },
             .TextInput(text) => {
                 if l.visible {
-                    l.caret_on = true
-                    w.set_timer(1u64, heimdall_blood.win_window.caret_blink_ms())
+                    l.caret_t0 = heimdall_blood.win_window.tick_ms()
                     outcome = on_text(mut l, text)
                     dirty = true
                 }
@@ -2906,6 +2917,10 @@ pub fn run() -> u8
         match heimdall_blood.win_sys.exe_path() { .Some(exe) => { let _ = heimdall_blood.win_apps.run(running_name(exe), "--background") }, .None => {} }
     }
     0u8
+}
+
+priv fn just_shown(l: State) -> bool needs { heimdall_blood.win_window.WinWindow } {
+    l.visible && heimdall_blood.win_window.tick_ms() - l.shown_at < 700u64
 }
 
 // The running file was renamed by the update; start the one in its place.
@@ -2995,6 +3010,20 @@ test "launcher keeps a chosen row when a late answer arrives" {
     l.chose = false
     refresh_synthetic(mut l)
     assert l.selected == 0u64
+}
+
+test "launcher caret fades, never snaps" {
+    assert caret_level(0u64).0 == 1000i32
+    let last: i32 = 1000i32
+    let t: u64 = 0u64
+    while t < 6000u64 {
+        let c = caret_level(t)
+        assert c.1 > 0u32
+        let step = if c.0 > last { c.0 - last } else { last - c.0 }
+        assert step <= 120i32
+        last = c.0
+        t += 15u64
+    }
 }
 
 test "launcher list positions far down stay in range" {

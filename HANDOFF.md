@@ -11,7 +11,8 @@ liquid-glass technique, the lightest and fastest build, and **Home as the hotkey
 - Check UI changes on the real screen (tools below), not only from logs.
 - The PC has no AVX2: always build with `BLOOD_CPU=generic`. C: and H: are nearly full, so build caches
   go to `I:\heart-build`. D: is failing: never use it.
-- The hook ignores simulated keys on purpose, so Home can only be tested by a person.
+- The installed hook ignores simulated keys on purpose. `tools/home.ps1` tests the same hook in a trial
+  instance that accepts them. Run it after any change to the window, its class name or the main loop.
 
 ## Layout
 
@@ -57,6 +58,14 @@ it with `schtasks /run /tn HeartLaunch`. After a change to the service, also run
   after a crash. Every pipe call has
   a timeout. The launcher accepts answers only from a session 0 server. This replaces the old setup, where
   the service pointed at an exe any user could overwrite.
+- **Hotkey.** The keyboard hook has its own thread and finds the window by class name. Up to 0.3.0 it still
+  looked for the class from before the rename, so Home did nothing; a test now keeps the names equal.
+- **Text.** Drawn 4 times larger with GDI and averaged down, cached per string. Heart carries three cuts of
+  Inter (`tools/make_fonts.py` writes `app/fonts.blood`; licence in `OFL-Inter.txt`). Arabic and other
+  scripts fall back to Windows fonts.
+- **Caret.** Drawn by the shader, so its fades need no redrawing.
+- **Icons.** Large artwork scaled down with a Lanczos filter, but only when it is the same picture as the
+  shell's small version. Square tiles get round corners. `heart.exe icon <item> <file>` shows the scores.
 - **Threads.** Workers get jobs as posted messages with a heap block and answer with `Event.Work`. Whoever
   unpacks a block frees it. A newer search replaces a waiting one.
 - **Glass.** Text and icons are drawn on a flat average colour; the shader recovers their alpha and puts
@@ -69,13 +78,12 @@ it with `schtasks /run /tn HeartLaunch`. After a change to the service, also run
 
 ## State on the owner's PC (30 Dec 2026)
 
-- Heart 0.3.0 installed and running; `HeartIndexer` runs from Program Files. `HeimdallIndexer` is removed.
+- Heart 0.3.1 installed and running (the service is still the 0.3.0 build, which has not changed since); `HeartIndexer` runs from Program Files. `HeimdallIndexer` is removed.
 - 4.33 million files on 5 drives; service 14.7 MB private when idle. Created, renamed and deleted files
   were checked live on H: and I:.
-- 43 unit tests, the self-test and the off-screen glass tests pass.
-- Home: hook installed, and its message opens and closes the installed panel. A real key press has to be
-  tried by a person.
-- Self-update has not run end to end yet: it needs a release newer than 0.3.0.
+- 48 unit tests, the self-test and the off-screen glass tests pass.
+- Home opens and closes a trial instance through the real hook (`tools/home.ps1`).
+- Self-update has not run end to end yet: it needs a release newer than 0.3.1.
 
 ## Open
 

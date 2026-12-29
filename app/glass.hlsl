@@ -26,7 +26,8 @@ cbuffer Params : register(b0)
     float2 uBackSize;   // backdrop texture size (px)
     float  uBlurLod;    // mip level used for the frost
     float  uShadow;     // shadow strength, 0..1
-    float4 uClip;       // x: top of the list (px), y: pull toward uBase, 0..1
+    float4 uClip;       // x: top of the list (px), y: pull toward uBase, 0..1; z: caret 0..1
+    float4 uCaret;      // text caret x, y, w, h (px)
 };
 
 Texture2D    gBack : register(t0);
@@ -181,6 +182,15 @@ float4 ps(VSOut i) : SV_Target
                 col = lerp(col, saturate(uBase.rgb + df / a), a);
             }
         }
+    }
+
+    // Caret: a rounded bar the app fades in and out without redrawing text.
+    if (uClip.z > 0.0 && uCaret.z > 0.0)
+    {
+        float2 half_ = uCaret.zw * 0.5;
+        float cd = sdRound(px, uCaret.xy + half_, half_, half_.x);
+        float3 ink = uDark > 0.5 ? float3(1.0, 1.0, 1.0) : float3(0.04, 0.05, 0.16);
+        col = lerp(col, ink, saturate(0.5 - cd) * uClip.z * 0.92);
     }
 
     // Dither away banding in the blur.
