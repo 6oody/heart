@@ -327,6 +327,11 @@ pub shareable extern service WinWindow {
     fn set_bk_mode(dc: u64, mode: i32) -> i32 = "SetBkMode";
     fn text_out(dc: u64, x: i32, y: i32, @ptr text: [u16], n: i32) -> i32 = "TextOutW";
     fn text_extent(dc: u64, @ptr text: [u16], n: i32, @ptr mut size: [i32]) -> i32 = "GetTextExtentPoint32W";
+    // Uniscribe: where a caret goes in shaped and right-to-left text.
+    fn script_analyse(dc: u64, @ptr text: [u16], n: i32, glyphs: i32, charset: i32, flags: u32, width: i32, control: u64, state: u64, dx: u64, tabs: u64, classes: u64, @ptr mut out: [u64]) -> i32 = "ScriptStringAnalyse";
+    fn script_x(at: u64, unit: i32, trailing: i32, @ptr mut x: [i32]) -> i32 = "ScriptStringCPtoX";
+    fn script_unit(at: u64, x: i32, @ptr mut unit: [i32], @ptr mut trailing: [i32]) -> i32 = "ScriptStringXtoCP";
+    fn script_free(@ptr mut at: [u64]) -> i32 = "ScriptStringFree";
     fn text_face(dc: u64, n: i32, @ptr mut face: [u16]) -> i32 = "GetTextFaceW";
     fn set_dibits(dc: u64, x: i32, y: i32, w: u32, h: u32, fx: i32, fy: i32, first: u32, lines: u32, @ptr px: [u32], @ptr info: [u32], colours: u32) -> i32 = "SetDIBitsToDevice";
     fn dib_section(dc: u64, @ptr info: [u32], usage: u32, @ptr mut bits: [u64], section: u64, offset: u32) -> u64 = "CreateDIBSection";
@@ -340,7 +345,6 @@ pub shareable extern service WinWindow {
     fn addr8(@ptr of: [u8], @ptr same: [u8], n: u64) -> u64 = "memcpy";
     // D3D11 / DXGI / DirectComposition (original Heimdall glass path).
     fn d3d11_create(adapter: u64, driver: u32, soft: u64, flags: u32, @ptr levels: [u32], nlevels: u32, sdk: u32, @ptr mut device: [u64], @ptr mut level: [u32], @ptr mut ctx: [u64]) -> i32 = "D3D11CreateDevice";
-    fn d3d_compile(@ptr src: [u8], len: u64, name: u64, defines: u64, include: u64, @ptr entry: [u8], @ptr target: [u8], flags1: u32, flags2: u32, @ptr mut code: [u64], @ptr mut errors: [u64]) -> i32 = "D3DCompile";
     fn dcomp_create(dxgi: u64, @ptr id: [u64], @ptr mut out: [u64]) -> i32 = "DCompositionCreateDevice";
 
 }
@@ -376,7 +380,16 @@ pub enum Event {
     MouseUp(u32, i32, i32)
     Wheel(i32, i32, i32)
     Timer(u64)
+    // Answer from a background thread: which (work.GOT_*), its tag, a block.
+    Work(u32, u64, u64)
     Quit
+}
+
+struct FontSlot {
+    face: str = ""
+    px: i32 = 0i32
+    weight: i32 = 0i32
+    handle: u64 = 0u64
 }
 
 pub struct Window {
@@ -395,11 +408,12 @@ pub struct Window {
     back_w: i32 = 0i32
     back_h: i32 = 0i32
     font: u64 = 0u64
+    fonts: Vec<FontSlot> = []
     pending_high: u32 = 0u32
     dip_w: i32 = 0i32
     dip_h: i32 = 0i32
-    win_x: i32 = 0i32
-    win_y: i32 = 0i32
+    pub win_x: i32 = 0i32
+    pub win_y: i32 = 0i32
     back_bits: u64 = 0u64
     raw: Vec<u32> = []
     panel_img: Vec<u32> = []
@@ -430,7 +444,6 @@ pub struct Window {
     present_zoom: i32 = 1000i32
     present_ox: i32 = 0i32
     present_oy: i32 = 0i32
-    fluent_ok: i32 = 0i32
     gpu_state: i32 = 0i32
     gpu_device: u64 = 0u64
     gpu_ctx: u64 = 0u64
@@ -443,9 +456,9 @@ pub struct Window {
     gpu_back_capture: u64 = 0u64
     gpu_content_tex: u64 = 0u64
     gpu_content_srv: u64 = 0u64
-    gpu_base_tex: u64 = 0u64
-    gpu_base_srv: u64 = 0u64
-    gpu_base_capture: u64 = 0u64
+    gpu_dcomp: u64 = 0u64
+    gpu_target: u64 = 0u64
+    gpu_visual: u64 = 0u64
     gpu_rtv: u64 = 0u64
     gpu_w: i32 = 0i32
     gpu_h: i32 = 0i32
@@ -455,6 +468,17 @@ pub struct Window {
     gpu_staging: u64 = 0u64
     base_solid: bool = false
     base_px: u32 = 0u32
+    // Selected row (px); list_top hides rows scrolled under the search bar.
+    sel_x: i32 = 0i32
+    sel_y: i32 = 0i32
+    sel_w: i32 = 0i32
+    sel_h: i32 = 0i32
+    sel_radius: i32 = 0i32
+    list_top: i32 = 0i32
+    // x, y, width, height of every icon drawn this frame (they composite opaque).
+    icon_rects: Vec<i32> = []
+    // Render tests: no swapchain, read the finished frame back instead.
+    pub offscreen: bool = false
     layered: bool = false
     cap_dc: u64 = 0u64
     cap_bitmap: u64 = 0u64
@@ -463,9 +487,6 @@ pub struct Window {
     cap_w: i32 = 0i32
     cap_h: i32 = 0i32
     row_buf: Vec<u32> = []
-    font_px: i32 = 0i32
-    font_weight: i32 = 0i32
-    font_face: str = ""
 }
 
 // Hook state block (heap, zeroed, address kept in GWLP_USERDATA so the
@@ -668,6 +689,9 @@ fn on_keyboard_hook(code: i32, w: u64, l: i64) -> i64 needs { WinWindow } {
 /// Single instance: the first process gets the mutex handle (keep it alive,
 /// never close it); a later one signals the running window to show itself
 /// and gets 0.
+/// Let a restarted Heart become the one instance.
+pub fn release_instance(mutex: u64) needs { WinWindow } { let _ = WinWindow.close_handle(mutex) }
+
 pub fn claim_instance() -> u64 needs { WinWindow } {
     let mutex = WinWindow.create_mutex(0u64, 0i32, wide(MUTEX_NAME).view_of())
     if mutex != 0u64 && WinWindow.last_error() == ERROR_ALREADY_EXISTS {
@@ -680,7 +704,11 @@ pub fn claim_instance() -> u64 needs { WinWindow } {
     mutex
 }
 
-pub fn create(width: i32, height: i32) -> Window needs { WinWindow } {
+pub fn create(width: i32, height: i32) -> Window needs { WinWindow } { create_as(CLASS_NAME, width, height) }
+
+/// Window under another class name, so a trial run and the installed Heart
+/// (whose keyboard hook finds its window by class) never mix.
+pub fn create_as(class_name: str, width: i32, height: i32) -> Window needs { WinWindow } {
     // Per-monitor DPI awareness v2; fails harmlessly if already set.
     let _ = WinWindow.dpi_aware(-4i64)
     let instance = WinWindow.module(0u64)
@@ -691,7 +719,7 @@ pub fn create(width: i32, height: i32) -> Window needs { WinWindow } {
         size: 80u32, style: 0u32, proc: WinWindow.window_proc(),
         cls_extra: 0i32, wnd_extra: 0i32, instance,
         icon: tray_icon, cursor: WinWindow.load_cursor(0u64, 32512u64),
-        background: 0u64, menu: 0u64, name: kept(CLASS_NAME), icon_small: tray_icon,
+        background: 0u64, menu: 0u64, name: kept(class_name), icon_small: tray_icon,
     }
     let _ = WinWindow.register_class(class)
     // WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW
@@ -700,7 +728,7 @@ pub fn create(width: i32, height: i32) -> Window needs { WinWindow } {
     // win over the GPU present, so the swapped CPU glass was what showed.
     // Layered is switched on only if GPU init/swapchain fails (fallback).
     // WS_POPUP only; width/height are DIPs, place() makes them physical.
-    let hwnd = WinWindow.create_window(0x200088u32, wide(CLASS_NAME).view_of(), wide("Heart").view_of(), 0x80000000u32, 0i32, 0i32, width, height, 0u64, 0u64, instance, 0u64)
+    let hwnd = WinWindow.create_window(0x200088u32, wide(class_name).view_of(), wide("Heart").view_of(), 0x80000000u32, 0i32, 0i32, width, height, 0u64, 0u64, instance, 0u64)
     let w = Window { hwnd, width, height, icon: tray_icon }
     w.dip_w = width
     w.dip_h = height
@@ -721,19 +749,13 @@ fn dpi_of(hwnd: u64) -> u32 needs { WinWindow } {
     if dpi == 0u32 { 96u32 } else { dpi }
 }
 
-pub fn Window.destroy(mut w: Window) needs { WinWindow } {
+pub fn Window.destroy(mut w: Window) needs { WinWindow, heimdall_blood.win_apps.WinApps } {
     if w.hwnd == 0u64 { return }
     let _ = WinWindow.unregister_hotkey(w.hwnd, HOTKEY_ID)
     if w.hook != 0u64 { let _ = WinWindow.unhook(w.hook); w.hook = 0u64 }
     if w.tray_on { let _ = w.set_tray(false) }
-    if w.font != 0u64 { let _ = WinWindow.delete_object(w.font); w.font = 0u64 }
-    if w.back_dc != 0u64 {
-        let _ = WinWindow.select_object(w.back_dc, w.back_old)
-        let _ = WinWindow.delete_object(w.back_bitmap)
-        let _ = WinWindow.delete_dc(w.back_dc)
-        w.back_dc = 0u64
-        w.back_bitmap = 0u64
-    }
+    w.free_surfaces()
+    w.gpu_teardown()
     let _ = WinWindow.destroy_window(w.hwnd)
     w.hwnd = 0u64
     // The state block and class-name copy stay on the process heap on
@@ -1035,6 +1057,7 @@ pub fn Window.poll_event(mut w: Window) -> Event needs { WinWindow } {
         if m == RELAY_DISPLAY { return .DisplayChanged }
         if m == RELAY_TASKBAR { return .TaskbarCreated }
         if m == RELAY_TRAY { return w.tray_event(msg.l) }
+        if m >= 0x8420u32 && m <= 0x842fu32 { return .Work(m, msg.w, msg.l.to_u64()) }
         if m == WM_KEYDOWN || m == WM_SYSKEYDOWN {
             let _ = WinWindow.translate_message(msg)
             return .Key(KeyEvent { code: msg.w.to_u32(), mods: held_mods(), ch: 0u32 })
@@ -1147,35 +1170,48 @@ pub fn Window.draw_line(mut w: Window, x0: i32, y0: i32, x1: i32, y1: i32, colou
 }
 
 /// Select the font used by draw_text/measure_text. `px` is the em height in
-/// physical pixels (scale by w.dpi / 96 in the glue); weight 400 = normal,
-/// 600 = semibold, 700 = bold.
-pub fn Window.set_font(mut w: Window, px: i32, weight: i32, face: str) needs { WinWindow } {
+/// physical pixels; weight 400 = normal, 600 = semibold. `role` is "icons",
+/// "display" or "text": the closest installed match to San Francisco wins
+/// (SF Pro itself is used only when the owner installed it).
+pub fn Window.set_font(mut w: Window, px: i32, weight: i32, role: str) needs { WinWindow } {
     w.ensure_backbuffer()
     if w.back_dc == 0u64 { return }
-    if w.font != 0u64 && w.font_px == px && w.font_weight == weight && w.font_face == face { return }
-    w.font_px = px
-    w.font_weight = weight
-    w.font_face = face.clone()
-    if w.font != 0u64 { let _ = WinWindow.delete_object(w.font); w.font = 0u64 }
-    // DEFAULT_CHARSET, CLEARTYPE_QUALITY. GDI has no fallback chains, so
-    // probe once: Segoe Fluent Icons (Win11) else Segoe MDL2 Assets
-    // (Win10, same codepoints); Variable faces else plain Segoe UI.
-    let use_face = face
-    if face == "Segoe Fluent Icons" {
-        if w.fluent_ok == 0i32 {
-            let probe = WinWindow.create_font(0i32 - 16i32, 0i32, 0i32, 0i32, 400i32, 0u32, 0u32, 0u32, 1u32, 0u32, 0u32, 5u32, 0u32, wide(face).view_of())
-            let old = WinWindow.select_object(w.back_dc, probe)
-            let got: Vec<u16> = Vec.filled(64u64, 0u16)
-            let _ = WinWindow.text_face(w.back_dc, 64i32, mut got)
-            let name = std.sys.utf16_slice_to_utf8(got.view_of()) catch { std.sys.Utf16Invalid { .. } => "" }
-            w.fluent_ok = if name.starts_with("Segoe Fluent") { 1i32 } else { 0i32 - 1i32 }
-            let _ = WinWindow.select_object(w.back_dc, old)
-            let _ = WinWindow.delete_object(probe)
+    for slot in w.fonts {
+        if slot.px == px && slot.weight == weight && slot.face == role {
+            if slot.handle != w.font {
+                w.font = slot.handle
+                let _ = WinWindow.select_object(w.back_dc, slot.handle)
+            }
+            return
         }
-        if w.fluent_ok < 0i32 { use_face = "Segoe MDL2 Assets" }
     }
-    w.font = WinWindow.create_font(0i32 - px, 0i32, 0i32, 0i32, weight, 0u32, 0u32, 0u32, 1u32, 0u32, 0u32, 5u32, 0u32, wide(use_face).view_of())
-    if w.font != 0u64 { let _ = WinWindow.select_object(w.back_dc, w.font) }
+    let faces: Vec<str> = if role == "icons" {
+        ["Segoe Fluent Icons", "Segoe MDL2 Assets"]
+    } else if role == "mono" {
+        ["SF Mono", "Cascadia Mono", "Consolas"]
+    } else if role == "display" {
+        ["SF Pro Display", "Inter Display", "Inter", "Segoe UI Variable Display", "Segoe UI"]
+    } else {
+        ["SF Pro Text", "Inter", "Segoe UI Variable Text", "Segoe UI"]
+    }
+    let handle: u64 = 0u64
+    for face in faces {
+        // DEFAULT_CHARSET, ANTIALIASED_QUALITY: grey edges like macOS;
+        // ClearType's colour fringes cannot be composited over glass.
+        let made = WinWindow.create_font(0i32 - px, 0i32, 0i32, 0i32, weight, 0u32, 0u32, 0u32, 1u32, 0u32, 0u32, 4u32, 0u32, wide(face).view_of())
+        let old = WinWindow.select_object(w.back_dc, made)
+        let got: Vec<u16> = Vec.filled(64u64, 0u16)
+        let n = WinWindow.text_face(w.back_dc, 64i32, mut got)
+        let _ = WinWindow.select_object(w.back_dc, old)
+        let len = if n > 1i32 { (n - 1i32).to_u64() } else { 0u64 }
+        let name = std.sys.utf16_slice_to_utf8(got.view_of()[0u64..len]) catch { std.sys.Utf16Invalid { .. } => "" }
+        if handle != 0u64 { let _ = WinWindow.delete_object(handle) }
+        handle = made
+        if name == face { break }
+    }
+    w.fonts.push(FontSlot { face: role.clone(), px, weight, handle })
+    w.font = handle
+    let _ = WinWindow.select_object(w.back_dc, handle)
 }
 
 pub fn Window.measure_text(mut w: Window, text: str) -> (i32, i32) needs { WinWindow } {
@@ -1193,6 +1229,80 @@ pub fn Window.draw_text(mut w: Window, x: i32, y: i32, text: str, colour: u32) n
     let units = wide(text)
     let _ = WinWindow.set_text_colour(w.back_dc, colour)
     let _ = WinWindow.text_out(w.back_dc, x, y, units.view_of(), (units.len() - 1u64).to_i32())
+}
+
+fn Window.analyse(mut w: Window, units: Vec<u16>) -> u64 needs { WinWindow } {
+    let n = (units.len() - 1u64).to_i32()
+    let out: [u64; 1] = [0u64]
+    // SSA_GLYPHS | SSA_FALLBACK; charset -1 = the text is UTF-16.
+    if n <= 0i32 || WinWindow.script_analyse(w.back_dc, units.view_of(), n, n * 2i32 + 16i32, 0i32 - 1i32, 0xa0u32, 0i32, 0u64, 0u64, 0u64, 0u64, 0u64, mut out) != 0i32 { 0u64 } else { out[0] }
+}
+
+/// Caret position (px from the text's left edge) before byte `at`, with the
+/// current font. In a right-to-left run it moves leftward.
+pub fn Window.caret_px(mut w: Window, text: str, at: u64) -> i32 needs { WinWindow } {
+    w.ensure_backbuffer()
+    let units = wide(text)
+    let run = w.analyse(units)
+    if run == 0u64 { return 0i32 }
+    let unit = (wide(text[0u64..at]).len() - 1u64).to_i32()
+    let x: [i32; 1] = [0i32]
+    let _ = if unit == 0i32 { WinWindow.script_x(run, 0i32, 0i32, mut x) } else { WinWindow.script_x(run, unit - 1i32, 1i32, mut x) }
+    let hold: [u64; 1] = [run]
+    let _ = WinWindow.script_free(mut hold)
+    if units.len() == 0u64 { 0i32 } else { x[0] }
+}
+
+/// Byte offset of the caret nearest to `px`.
+pub fn Window.byte_at_px(mut w: Window, text: str, px: i32) -> u64 needs { WinWindow } {
+    w.ensure_backbuffer()
+    let units = wide(text)
+    let run = w.analyse(units)
+    if run == 0u64 { return 0u64 }
+    let unit: [i32; 1] = [0i32]
+    let trailing: [i32; 1] = [0i32]
+    let _ = WinWindow.script_unit(run, px, mut unit, mut trailing)
+    let hold: [u64; 1] = [run]
+    let _ = WinWindow.script_free(mut hold)
+    let want = unit[0] + trailing[0]
+    if want <= 0i32 || units.len() == 0u64 { return 0u64 }
+    let at: u64 = 0u64
+    while at < text.len() && (wide(text[0u64..at]).len() - 1u64).to_i32() < want {
+        at += 1u64
+        while at < text.len() && !text.is_char_boundary(at) { at += 1u64 }
+    }
+    at
+}
+
+/// Blend premultiplied BGRA pixels over the back buffer.
+pub fn Window.draw_pixels(mut w: Window, px: [u32], pw: i32, ph: i32, x: i32, y: i32) needs { WinWindow } {
+    w.ensure_backbuffer()
+    if w.back_bits == 0u64 || pw <= 0i32 || ph <= 0i32 || px.len() < (pw * ph).to_u64() || x < 0i32 || x + pw > w.width { return }
+    w.icon_rects.push(x)
+    w.icon_rects.push(y)
+    w.icon_rects.push(pw)
+    w.icon_rects.push(ph)
+    if w.row_buf.len() < pw.to_u64() { w.row_buf = Vec.filled(pw.to_u64(), 0u32) }
+    let row: i32 = 0i32
+    while row < ph {
+        let yy = y + row
+        if yy >= 0i32 && yy < w.height {
+            let at = w.back_bits + ((yy * w.width + x) * 4i32).to_u64()
+            let _ = WinWindow.mem_read32(mut w.row_buf, at, (pw * 4i32).to_u64())
+            let i: i32 = 0i32
+            while i < pw {
+                let c = px[(row * pw + i).to_u64()]
+                let inv = 255i32 - (c >> 24u32).to_i32()
+                if inv < 255i32 {
+                    let d = w.row_buf[i.to_u64()]
+                    w.row_buf[i.to_u64()] = pack_px(chan(c, 16u32) + chan(d, 16u32) * inv / 255i32, chan(c, 8u32) + chan(d, 8u32) * inv / 255i32, chan(c, 0u32) + chan(d, 0u32) * inv / 255i32)
+                }
+                i += 1i32
+            }
+            let _ = WinWindow.mem_write32(at, w.row_buf.view_of(), (pw * 4i32).to_u64())
+        }
+        row += 1i32
+    }
 }
 
 /// Copy top-down 32-bit pixels (BGRA/BGRX, alpha ignored by GDI) into the
@@ -1301,6 +1411,11 @@ pub fn Window.restore_rect(mut w: Window, x: i32, y: i32, rw: i32, rh: i32) need
 pub fn Window.present(mut w: Window) needs { WinWindow, heimdall_blood.win_apps.WinApps } {
     w.ensure_backbuffer()
     if w.gpu_present() { return }
+    if w.gpu_state == 2i32 && w.base_solid {
+        // Device lost (driver reset, GPU removed): one fresh device.
+        w.gpu_teardown()
+        if w.gpu_present() { return }
+    }
     // GPU failed at present time: layered CPU surface is the fallback
     // (solid-base content still renders readably through it).
     w.ensure_layered()
@@ -1662,14 +1777,16 @@ fn rr_dist(x: i32, y: i32, rx: i32, ry: i32, rw: i32, rh: i32, radius: i32) -> i
 
 /// Composite panel+shadow+rim over the raw capture into the back buffer.
 /// Cached per (capture, panel height, theme); text/icons draw over it.
-pub fn Window.begin_glass(mut w: Window, light: bool, panel_h: i32, margin: i32, radius: i32) needs { WinWindow } {
+pub fn Window.begin_glass(mut w: Window, light: bool, panel_h: i32, margin: i32, radius: i32) needs { WinWindow, heimdall_blood.win_apps.WinApps } {
     let prev_h = w.glass_h
     let prev_light = w.glass_light
+    if w.gpu_state == 0i32 { let _ = w.gpu_init() }
+    w.icon_rects = []
+    w.sel_h = 0i32
     w.glass_margin = margin
     w.glass_radius = radius
     w.glass_light = light
     w.glass_h = panel_h
-    if prev_h != panel_h || prev_light != light { w.gpu_base_capture = 0u64 }
     w.ensure_backbuffer()
     if w.back_dc == 0u64 { return }
     let width = w.width
@@ -1702,7 +1819,6 @@ pub fn Window.begin_glass(mut w: Window, light: bool, panel_h: i32, margin: i32,
         w.base_px = tint_px(pack_px(r / c, g / c, b / c), light)
         w.base_solid = true
         w.glass_frame = []
-        w.gpu_base_capture = 0u64
         // COLORREF is R-low-byte; base_px is DIB order (R at byte2).
         w.begin_frame(rgb(chan(w.base_px, 16u32).to_u32(), chan(w.base_px, 8u32).to_u32(), chan(w.base_px, 0u32).to_u32()))
         return
@@ -1818,6 +1934,28 @@ pub fn Window.begin_glass(mut w: Window, light: bool, panel_h: i32, margin: i32,
     }
 }
 
+/// Average glass colour behind the content (COLORREF): text colours blend
+/// against it so secondary text picks up the backdrop's hue.
+pub fn Window.base_colour(w: Window, light: bool) -> u32 {
+    if !w.base_solid { return if light { rgb(244u32, 244u32, 246u32) } else { rgb(29u32, 31u32, 34u32) } }
+    rgb(chan(w.base_px, 16u32).to_u32(), chan(w.base_px, 8u32).to_u32(), chan(w.base_px, 0u32).to_u32())
+}
+
+/// Top of the scrolling list (px): rows above it hide under the search bar.
+pub fn Window.set_list_top(mut w: Window, y: i32) { w.list_top = y }
+
+/// Selected-row pill. On the GPU it is a flat rectangle here and the shader
+/// rounds the corners; the CPU fallback rounds it itself.
+pub fn Window.draw_selection(mut w: Window, x: i32, y: i32, width: i32, height: i32, radius: i32, light: bool, accent: u32) needs { WinWindow } {
+    if !w.base_solid { w.draw_droplet(x, y, width, height, radius, light, accent); return }
+    w.sel_x = x
+    w.sel_y = y
+    w.sel_w = width
+    w.sel_h = height
+    w.sel_radius = radius
+    w.draw_rect(x, y, width, height, accent)
+}
+
 /// Selected-row droplet: lerp toward white 0.085 dark / 0.42 light, then
 /// toward accent 0.07, radius 12 DIP, specular top rim. Over glass pixels.
 pub fn Window.draw_droplet(mut w: Window, x: i32, y: i32, width: i32, height: i32, radius: i32, light: bool, accent: u32) needs { WinWindow } {
@@ -1847,13 +1985,6 @@ pub fn Window.draw_droplet(mut w: Window, x: i32, y: i32, width: i32, height: i3
         }
         yy += 1i32
     }
-}
-
-pub fn Window.draw_icon(mut w: Window, handle: u64, x: i32, y: i32, size: i32) needs { WinWindow } {
-    w.ensure_backbuffer()
-    if w.back_dc == 0u64 || handle == 0u64 || size <= 0i32 { return }
-    // DI_NORMAL = 3 (image + mask, alpha honoured by the shell icon).
-    let _ = WinWindow.draw_icon(w.back_dc, x, y, handle, size, size, 0u32, 0u64, 3u32)
 }
 
 /// Present with open animation: fade (opacity milli) + zoom (milli,
@@ -1923,7 +2054,19 @@ pub fn Window.dump_bmp(mut w: Window, path: str) -> bool needs { WinWindow } {
     let height = w.height
     let n = (width * height).to_u64()
     let frame: Vec<u32> = Vec.filled(n, 0u32)
-    let _ = WinWindow.mem_read32(mut frame, w.back_bits, n * 4u64)
+    if w.offscreen && w.present_out.len() == n && w.raw.len() == n {
+        // Premultiplied shader output over the backdrop: what DWM shows.
+        let k: u64 = 0u64
+        while k < n {
+            let px = w.present_out[k]
+            let inv = 255i32 - (px >> 24u32).to_i32()
+            let under = w.raw[k]
+            frame[k] = pack_px(chan(px, 16u32) + chan(under, 16u32) * inv / 255i32, chan(px, 8u32) + chan(under, 8u32) * inv / 255i32, chan(px, 0u32) + chan(under, 0u32) * inv / 255i32)
+            k += 1u64
+        }
+    } else {
+        let _ = WinWindow.mem_read32(mut frame, w.back_bits, n * 4u64)
+    }
     let data: Vec<u8> = Vec.filled(54u64 + n * 4u64, 0u8)
     data[0] = 66u8
     data[1] = 77u8
@@ -1946,20 +2089,46 @@ pub fn Window.dump_bmp(mut w: Window, path: str) -> bool needs { WinWindow } {
     ok && done[0].to_u64() == data.len()
 }
 
-/// Free glass buffers (hide path: idle RAM back to baseline).
-pub fn Window.free_glass(mut w: Window) {
-    // raw + present_frame stay allocated for reuse (realloc+zero of two
-    // full frames was part of open cost); heap trim on hide pages them
-    // out of the idle working set. CPU-only buffers are freed.
+/// Free every frame-sized buffer and GDI surface (hide path). They cost
+/// about a millisecond to make again and several MB to keep.
+pub fn Window.free_surfaces(mut w: Window) needs { WinWindow } {
+    for slot in w.fonts { let _ = WinWindow.delete_object(slot.handle) }
+    if w.back_dc != 0u64 {
+        let _ = WinWindow.select_object(w.back_dc, w.back_old)
+        let _ = WinWindow.delete_object(w.back_bitmap)
+        let _ = WinWindow.delete_dc(w.back_dc)
+    }
+    if w.cap_dc != 0u64 {
+        let _ = WinWindow.select_object(w.cap_dc, w.cap_old)
+        let _ = WinWindow.delete_object(w.cap_bitmap)
+        let _ = WinWindow.delete_dc(w.cap_dc)
+    }
+    if w.layer_dc != 0u64 {
+        let _ = WinWindow.select_object(w.layer_dc, w.layer_old)
+        let _ = WinWindow.delete_object(w.layer_bitmap)
+        let _ = WinWindow.delete_dc(w.layer_dc)
+    }
+    w.fonts = []
+    w.font = 0u64
+    w.back_dc = 0u64
+    w.back_bitmap = 0u64
+    w.back_bits = 0u64
+    w.cap_dc = 0u64
+    w.cap_bitmap = 0u64
+    w.cap_bits = 0u64
+    w.layer_dc = 0u64
+    w.layer_bitmap = 0u64
+    w.layer_bits = 0u64
+    w.raw = []
     w.panel_img = []
     w.glass_frame = []
+    w.present_frame = []
     w.present_out = []
+    w.alpha_mask = []
+    w.shadow_mask = []
     w.base_solid = false
-    // alpha/shadow masks stay cached: geometry rarely changes and
-    // rebuilding them cost a full rr_dist pass on every show.
     w.glass_h = 0i32
 }
-
 
 // ---- GPU glass: exact original Heimdall technique --------------------------
 // Direct3D 11 pixel shader (glass.hlsl, MIT, Kryzern/Heimdall) over a
@@ -1969,7 +2138,6 @@ pub fn Window.free_glass(mut w: Window) {
 // (WS_EX_NOREDIRECTIONBITMAP), exactly like the original. App content
 // (text/icons) drawn over the CPU base is composited in the same shader.
 // Any D3D failure falls back to the layered CPU present below.
-const GLASS_HLSL: str = "// Heart glass.\n//\n// One full-screen triangle, one pixel shader, drawn only when something\n// changes. The desktop behind the panel is captured once per open, mip-mapped,\n// and sampled here. Everything \"liquid\" happens at the rim: the background is\n// refracted outward along the panel's SDF normal, red and blue split slightly,\n// and a specular line follows a light that tracks the selection. The middle of\n// the panel stays calm so text reads cleanly.\n\ncbuffer Params : register(b0)\n{\n    float2 uSize;       // render target size, px\n    float  uScale;      // DPI scale (1.0 = 96 dpi)\n    float  uDark;       // 1 = dark theme\n    float4 uShape;      // panel x, y, w, h (px)\n    float4 uSel;        // selection droplet x, y, w, h (px)\n    float4 uTint;       // rgb, strength\n    float4 uAccent;     // rgb, unused\n    float  uRadius;     // panel corner radius (px)\n    float  uSelRadius;  // droplet corner radius (px)\n    float  uSelAlpha;   // droplet visibility\n    float  uOpacity;    // whole-panel fade\n    float2 uLight;      // unit vector pointing toward the light\n    float  uBackdrop;   // 1 when a captured backdrop is bound\n    float  uLens;       // rim refraction distance (px at 1.0 scale)\n    float2 uBackSize;   // backdrop texture size (px)\n    float  uBlurLod;    // mip level used for the frost\n    float  uShadow;     // shadow strength, 0..1\n};\n\nTexture2D    gBack : register(t0);\nTexture2D    gContent : register(t1);\nTexture2D    gBase : register(t2);\nSamplerState gSamp : register(s0);\n\nstruct VSOut { float4 pos : SV_Position; };\n\nVSOut vs(uint id : SV_VertexID)\n{\n    VSOut o;\n    float2 uv = float2((id << 1) & 2, id & 2);\n    o.pos = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);\n    return o;\n}\n\nfloat sdRound(float2 p, float2 c, float2 h, float r)\n{\n    float2 q = abs(p - c) - h + r;\n    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;\n}\n\n// 9-tap tent over a mip level: a soft blur for the cost of nine fetches.\nfloat3 frost(float2 px, float lod)\n{\n    float2 uv = px / uBackSize;\n    float2 t = exp2(lod) * 0.9 / uBackSize;\n    float3 s = gBack.SampleLevel(gSamp, uv, lod).rgb * 4.0;\n    s += gBack.SampleLevel(gSamp, uv + float2( t.x, 0.0), lod).rgb * 2.0;\n    s += gBack.SampleLevel(gSamp, uv + float2(-t.x, 0.0), lod).rgb * 2.0;\n    s += gBack.SampleLevel(gSamp, uv + float2(0.0,  t.y), lod).rgb * 2.0;\n    s += gBack.SampleLevel(gSamp, uv + float2(0.0, -t.y), lod).rgb * 2.0;\n    s += gBack.SampleLevel(gSamp, uv + t, lod).rgb;\n    s += gBack.SampleLevel(gSamp, uv - t, lod).rgb;\n    s += gBack.SampleLevel(gSamp, uv + float2(t.x, -t.y), lod).rgb;\n    s += gBack.SampleLevel(gSamp, uv + float2(-t.x, t.y), lod).rgb;\n    return s / 16.0;\n}\n\nfloat luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }\n\nfloat hash(float2 p) { return frac(sin(dot(p, float2(12.9898, 78.233))) * 43758.5453); }\n\nfloat4 ps(VSOut i) : SV_Target\n{\n    float2 px = i.pos.xy;\n    float2 c = uShape.xy + uShape.zw * 0.5;\n    float2 h = uShape.zw * 0.5;\n    float d = sdRound(px, c, h, uRadius);\n    float cov = saturate(0.5 - d);\n\n    // Soft ambient shadow plus a tight contact shadow, faded out well before\n    // the edge of the window so it never shows a hard border.\n    float sd = max(sdRound(px - float2(0.0, 8.0 * uScale), c, h, uRadius), 0.0);\n    float sigma = 13.0 * uScale;\n    float shadow = exp(-sd * sd / (2.0 * sigma * sigma)) * lerp(0.20, 0.42, uDark);\n    shadow += exp(-max(d, 0.0) / (2.0 * uScale)) * lerp(0.10, 0.22, uDark);\n    float edge = min(min(px.x, px.y), min(uSize.x - px.x, uSize.y - px.y));\n    shadow *= smoothstep(0.0, 14.0 * uScale, edge);\n    shadow *= uShadow * uOpacity * (1.0 - cov);\n\n    if (cov <= 0.0)\n        return float4(0.0, 0.0, 0.0, shadow);\n\n    // Outward normal from the SDF gradient.\n    float2 e1 = float2(1.0, 0.0);\n    float2 n = float2(sdRound(px + e1.xy, c, h, uRadius) - sdRound(px - e1.xy, c, h, uRadius),\n                      sdRound(px + e1.yx, c, h, uRadius) - sdRound(px - e1.yx, c, h, uRadius));\n    n = n / max(length(n), 1e-4);\n\n    float depth = max(-d, 0.0);\n    float rimW = 18.0 * uScale;\n    float t = saturate(1.0 - depth / rimW);\n    float bend = t * t * t;\n\n    float3 col;\n    if (uBackdrop > 0.5)\n    {\n        // Refraction: near the rim, sample the world from beyond the edge.\n        float2 sp = px + n * bend * uLens * uScale;\n        col = frost(sp, uBlurLod);\n        if (bend > 0.015)\n        {\n            float ca = bend * 1.1 * uScale;\n            col.r = frost(sp + n * ca, uBlurLod).r;\n            col.b = frost(sp - n * ca, uBlurLod).b;\n        }\n\n        // Vibrancy, then adapt to how bright the world is right behind this\n        // pixel, so the text colour never has to change.\n        col = lerp(luma(col).xxx, col, 1.12);\n        float bg = luma(gBack.SampleLevel(gSamp, sp / uBackSize, uBlurLod + 2.0).rgb);\n        if (uDark > 0.5)\n            col *= lerp(0.80, 0.30, saturate((bg - 0.12) * 1.6));\n        else\n        {\n            // Light glass brightens like a screen blend: what's behind still\n            // tints the panel instead of being washed toward a flat grey.\n            col = lerp(luma(col).xxx, col, 1.0);\n            col = 1.0 - (1.0 - saturate(col)) * lerp(0.38, 0.55, saturate((bg - 0.35) * 1.6));\n        }\n        col = lerp(col, uTint.rgb, uTint.a);\n    }\n    else\n    {\n        col = uTint.rgb;\n    }\n\n    // Light: a crisp specular line on the rim that faces the light, a dimmer\n    // bounce on the far side, and a faint glow inside the bevel.\n    float facing = saturate(dot(n, uLight));\n    float away = saturate(dot(n, -uLight));\n    float line_ = 1.0 - smoothstep(0.0, 1.4 * uScale, abs(depth - 0.6 * uScale));\n    float spec = line_ * (0.10 + 0.70 * facing * facing + 0.22 * away * away * away);\n    col += spec * lerp(0.85, 0.55, uDark);\n    col += bend * (0.035 + 0.09 * facing) * lerp(1.0, 0.8, uDark);\n    if (uDark < 0.5)\n    {\n        // Light theme needs a hint of edge definition against white windows.\n        float edge = 1.0 - smoothstep(0.0, 1.0 * uScale, depth);\n        col = lerp(col, col * 0.72, edge * 0.45 * (1.0 - facing));\n    }\n\n    // Selection droplet: a small piece of thicker glass riding on the panel.\n    if (uSelAlpha > 0.001)\n    {\n        float2 sc = uSel.xy + uSel.zw * 0.5;\n        float ds = sdRound(px, sc, uSel.zw * 0.5, uSelRadius);\n        float sCov = saturate(0.5 - ds) * uSelAlpha;\n        float sDepth = max(-ds, 0.0);\n        float sT = saturate(1.0 - sDepth / (10.0 * uScale));\n        col = lerp(col, float3(1.0, 1.0, 1.0), sCov * lerp(0.42, 0.085, uDark));\n        col = lerp(col, uAccent.rgb, sCov * 0.07);\n        col += sCov * sT * sT * lerp(0.08, 0.05, uDark);\n        float2 sn = float2(sdRound(px + e1.xy, sc, uSel.zw * 0.5, uSelRadius) - sdRound(px - e1.xy, sc, uSel.zw * 0.5, uSelRadius),\n                           sdRound(px + e1.yx, sc, uSel.zw * 0.5, uSelRadius) - sdRound(px - e1.yx, sc, uSel.zw * 0.5, uSelRadius));\n        sn = sn / max(length(sn), 1e-4);\n        float sLine = (1.0 - smoothstep(0.0, 1.2 * uScale, abs(ds + 0.6 * uScale))) * uSelAlpha;\n        col += sLine * (0.05 + 0.30 * saturate(dot(sn, uLight))) * lerp(0.9, 0.7, uDark);\n        if (uDark < 0.5)\n            col -= sLine * 0.06 * saturate(dot(sn, -uLight));\n    }\n\n    // Content (text/icons/droplet) drawn by the app over the CPU glass\n    // base: where it differs from the base, it replaces the glass pixel.\n    if (uAccent.a > 0.5)\n    {\n        float3 ct = gContent.Load(int3(int(px.x), int(px.y), 0)).rgb;\n        float3 bs = gBase.Load(int3(int(px.x), int(px.y), 0)).rgb;\n        float diff = max(max(abs(ct.r-bs.r), abs(ct.g-bs.g)), abs(ct.b-bs.b));\n        col = lerp(col, ct, saturate(diff * 255.0));\n    }\n\n    // Dither away banding in the blur.\n    col += (hash(px) - 0.5) * (1.5 / 255.0);\n\n    float a = cov * uOpacity;\n    return float4(saturate(col) * a, a + shadow);\n}\n"
 
 fn gpu_slot(this: u64, i: u64) -> u64 needs { WinWindow, heimdall_blood.win_apps.WinApps } {
     let p: [u64; 1] = [0u64]
@@ -1997,19 +2165,6 @@ fn iid_dcomp_device() -> [u64; 2] {
 }
 fn iid_d3d11_texture2d() -> [u64; 2] {
     [0x4E89D2086F15AAF2u64, 0x9C4FD3359548B49Au64]
-}
-
-fn gpu_compile(entry: str, target: str) -> u64 needs { WinWindow, heimdall_blood.win_apps.WinApps } {
-    let src: Vec<u8> = std.bytes.of_str(GLASS_HLSL)
-    let e: Vec<u8> = std.bytes.of_str(entry)
-    e.push(0u8)
-    let t: Vec<u8> = std.bytes.of_str(target)
-    t.push(0u8)
-    let code: [u64; 1] = [0u64]
-    let errs: [u64; 1] = [0u64]
-    let hr = WinWindow.d3d_compile(src.view_of(), src.len(), 0u64, 0u64, 0u64, e.view_of(), t.view_of(), 32768u32, 0u32, mut code, mut errs)
-    gpu_release(errs[0])
-    if hr < 0i32 { 0u64 } else { code[0] }
 }
 
 fn Window.gpu_make_texture(mut w: Window, width: i32, height: i32, mips: bool) -> (u64, u64) needs { WinWindow, heimdall_blood.win_apps.WinApps } {
@@ -2062,7 +2217,9 @@ fn Window.gpu_init(mut w: Window) -> bool needs { WinWindow, heimdall_blood.win_
         32u32, 2u32, 0u32, 3u32, 1u32, 0u32,
     ]
     let swap: [u64; 1] = [0u64]
-    let swap_hr = heimdall_blood.win_apps.WinApps.com_swap_create(gpu_slot(factory[0], 24u64), factory[0], w.gpu_device, desc, 0u64, mut swap)
+    let swap_hr = if w.offscreen { 0i32 - 1i32 } else { heimdall_blood.win_apps.WinApps.com_swap_create(gpu_slot(factory[0], 24u64), factory[0], w.gpu_device, desc, 0u64, mut swap) }
+    gpu_release(factory[0])
+    gpu_release(adapter[0])
     if swap_hr < 0i32 || swap[0] == 0u64 {
         // Composition swapchain unavailable (old GPU/driver/session):
         // same shader renders offscreen, readback presents layered.
@@ -2074,37 +2231,31 @@ fn Window.gpu_init(mut w: Window) -> bool needs { WinWindow, heimdall_blood.win_
     if w.gpu_swap != 0u64 {
     let dcomp: [u64; 1] = [0u64]
         if WinWindow.dcomp_create(dxgi, iid_dcomp_device(), mut dcomp) < 0i32 || dcomp[0] == 0u64 { w.gpu_fail = 6i32; return false }
+        w.gpu_dcomp = dcomp[0]
         let target: [u64; 1] = [0u64]
         if heimdall_blood.win_apps.WinApps.com_target(gpu_slot(dcomp[0], 6u64), dcomp[0], w.hwnd, 1i32, mut target) < 0i32 { w.gpu_fail = 7i32; return false }
+        w.gpu_target = target[0]
         let visual: [u64; 1] = [0u64]
         if heimdall_blood.win_apps.WinApps.com_out(gpu_slot(dcomp[0], 7u64), dcomp[0], mut visual) < 0i32 { w.gpu_fail = 8i32; return false }
+        w.gpu_visual = visual[0]
         if heimdall_blood.win_apps.WinApps.com_one(gpu_slot(visual[0], 15u64), visual[0], w.gpu_swap) < 0i32 { w.gpu_fail = 9i32; return false }
         if heimdall_blood.win_apps.WinApps.com_one(gpu_slot(target[0], 3u64), target[0], visual[0]) < 0i32 { w.gpu_fail = 10i32; return false }
         if heimdall_blood.win_apps.WinApps.com0(gpu_slot(dcomp[0], 3u64), dcomp[0]) < 0i32 { w.gpu_fail = 11i32; return false }
     }
-    // Shaders: original glass.hlsl vs/ps, compiled at runtime like original.
-    let vsb = gpu_compile("vs", "vs_4_0")
-    let psb = gpu_compile("ps", "ps_4_0")
-    if vsb == 0u64 || psb == 0u64 { w.gpu_fail = 12i32; return false }
+    gpu_release(dxgi)
+    // Shaders: glass.hlsl, compiled ahead of time (tools/compile_shader.py).
+    let vbytes: Vec<u8> = heimdall_blood.b64.decode(heimdall_blood.shader.VS) ?? []
+    let pbytes: Vec<u8> = heimdall_blood.b64.decode(heimdall_blood.shader.PS) ?? []
+    if vbytes.len() == 0u64 || pbytes.len() == 0u64 { w.gpu_fail = 12i32; return false }
     let vs: [u64; 1] = [0u64]
     let ps: [u64; 1] = [0u64]
-    let vptr = heimdall_blood.win_apps.WinApps.com_blob_ptr(gpu_slot(vsb, 3u64), vsb)
-    let vlen = heimdall_blood.win_apps.WinApps.com_blob_size(gpu_slot(vsb, 4u64), vsb)
-    let pptr = heimdall_blood.win_apps.WinApps.com_blob_ptr(gpu_slot(psb, 3u64), psb)
-    let plen = heimdall_blood.win_apps.WinApps.com_blob_size(gpu_slot(psb, 4u64), psb)
-    let vbytes: Vec<u8> = Vec.filled(vlen, 0u8)
-    let pbytes: Vec<u8> = Vec.filled(plen, 0u8)
-    let _ = WinWindow.mem_read8(mut vbytes, vptr, vlen)
-    let _ = WinWindow.mem_read8(mut pbytes, pptr, plen)
-    let ok_vs = heimdall_blood.win_apps.WinApps.com_shader(gpu_slot(w.gpu_device, 12u64), w.gpu_device, vbytes.view_of(), vlen, 0u64, mut vs) >= 0i32
-    let ok_ps = heimdall_blood.win_apps.WinApps.com_shader(gpu_slot(w.gpu_device, 15u64), w.gpu_device, pbytes.view_of(), plen, 0u64, mut ps) >= 0i32
-    gpu_release(vsb)
-    gpu_release(psb)
+    let ok_vs = heimdall_blood.win_apps.WinApps.com_shader(gpu_slot(w.gpu_device, 12u64), w.gpu_device, vbytes.view_of(), vbytes.len(), 0u64, mut vs) >= 0i32
+    let ok_ps = heimdall_blood.win_apps.WinApps.com_shader(gpu_slot(w.gpu_device, 15u64), w.gpu_device, pbytes.view_of(), pbytes.len(), 0u64, mut ps) >= 0i32
     if !ok_vs || !ok_ps { w.gpu_fail = 13i32; return false }
     w.gpu_vs = vs[0]
     w.gpu_ps = ps[0]
-    // Constant buffer: 128 bytes dynamic.
-    let cbd: [u32; 6] = [128u32, 2u32, 4u32, 65536u32, 0u32, 0u32]
+    // Constant buffer: 144 bytes dynamic.
+    let cbd: [u32; 6] = [144u32, 2u32, 4u32, 65536u32, 0u32, 0u32]
     let cb: [u64; 1] = [0u64]
     if heimdall_blood.win_apps.WinApps.com_buffer(gpu_slot(w.gpu_device, 3u64), w.gpu_device, cbd, 0u64, mut cb) < 0i32 { w.gpu_fail = 14i32; return false }
     w.gpu_cb = cb[0]
@@ -2119,8 +2270,71 @@ fn Window.gpu_init(mut w: Window) -> bool needs { WinWindow, heimdall_blood.win_
     true
 }
 
-/// Warm the GPU at startup (hidden): D3D device + shader compile was
-/// ~500 ms of the first show. Falls back to layered if GPU/swapchain
+/// Drop the device and everything made from it (hide path). The driver keeps
+/// tens of MB per device; making it again is part of the next show.
+pub fn Window.gpu_teardown(mut w: Window) needs { WinWindow, heimdall_blood.win_apps.WinApps } {
+    if w.gpu_ctx != 0u64 {
+        // ID3D11DeviceContext::ClearState
+        let _ = heimdall_blood.win_apps.WinApps.com0(gpu_slot(w.gpu_ctx, 110u64), w.gpu_ctx)
+    }
+    if w.gpu_target != 0u64 {
+        let _ = heimdall_blood.win_apps.WinApps.com_one(gpu_slot(w.gpu_target, 3u64), w.gpu_target, 0u64)
+        let _ = heimdall_blood.win_apps.WinApps.com0(gpu_slot(w.gpu_dcomp, 3u64), w.gpu_dcomp)
+    }
+    for object in [w.gpu_rtv, w.gpu_content_srv, w.gpu_content_tex, w.gpu_back_srv, w.gpu_off_tex, w.gpu_staging,
+        w.gpu_cb, w.gpu_sampler, w.gpu_vs, w.gpu_ps, w.gpu_visual, w.gpu_target, w.gpu_dcomp, w.gpu_swap] {
+        gpu_release(object)
+    }
+    if w.gpu_ctx != 0u64 {
+        // Flush: released objects are destroyed now, not at the next draw.
+        let _ = heimdall_blood.win_apps.WinApps.com0(gpu_slot(w.gpu_ctx, 111u64), w.gpu_ctx)
+    }
+    gpu_release(w.gpu_ctx)
+    gpu_release(w.gpu_device)
+    w.gpu_rtv = 0u64
+    w.gpu_content_srv = 0u64
+    w.gpu_content_tex = 0u64
+    w.gpu_back_srv = 0u64
+    w.gpu_off_tex = 0u64
+    w.gpu_staging = 0u64
+    w.gpu_cb = 0u64
+    w.gpu_sampler = 0u64
+    w.gpu_vs = 0u64
+    w.gpu_ps = 0u64
+    w.gpu_visual = 0u64
+    w.gpu_target = 0u64
+    w.gpu_dcomp = 0u64
+    w.gpu_swap = 0u64
+    w.gpu_ctx = 0u64
+    w.gpu_device = 0u64
+    // 3 = failed for good (layered fallback); anything else starts over.
+    if w.gpu_state != 3i32 { w.gpu_state = 0i32 }
+}
+
+/// Keep the device but free every frame texture, and ask the driver to drop
+/// its caches (IDXGIDevice3::Trim).
+pub fn Window.gpu_idle(mut w: Window) needs { WinWindow, heimdall_blood.win_apps.WinApps } {
+    if w.gpu_state != 2i32 { return }
+    let _ = heimdall_blood.win_apps.WinApps.com0(gpu_slot(w.gpu_ctx, 110u64), w.gpu_ctx)
+    for object in [w.gpu_rtv, w.gpu_content_srv, w.gpu_content_tex, w.gpu_back_srv, w.gpu_off_tex, w.gpu_staging] {
+        gpu_release(object)
+    }
+    w.gpu_rtv = 0u64
+    w.gpu_content_srv = 0u64
+    w.gpu_content_tex = 0u64
+    w.gpu_back_srv = 0u64
+    w.gpu_off_tex = 0u64
+    w.gpu_staging = 0u64
+    let _ = heimdall_blood.win_apps.WinApps.com0(gpu_slot(w.gpu_ctx, 111u64), w.gpu_ctx)
+    // IDXGIDevice3 {6007896c-3244-4afd-bf18-a6d3beda5023}
+    let dxgi3 = gpu_qi(w.gpu_device, [0x4AFD32446007896Cu64, 0x2350DABED3A618BFu64])
+    if dxgi3 != 0u64 {
+        let _ = heimdall_blood.win_apps.WinApps.com0(gpu_slot(dxgi3, 17u64), dxgi3)
+        gpu_release(dxgi3)
+    }
+}
+
+/// Warm the GPU before the first show. Falls back to layered if GPU/swapchain
 /// is unavailable, so the CPU glass path owns the surface then.
 pub fn Window.prewarm_gpu(mut w: Window) -> bool needs { WinWindow, heimdall_blood.win_apps.WinApps } {
     w.center_on_cursor_monitor()
@@ -2136,21 +2350,20 @@ pub fn Window.prewarm_gpu(mut w: Window) -> bool needs { WinWindow, heimdall_blo
 fn Window.gpu_present(mut w: Window) -> bool needs { WinWindow, heimdall_blood.win_apps.WinApps } {
     if w.hwnd == 0u64 || w.back_bits == 0u64 || w.width <= 0i32 || w.height <= 0i32 { w.gpu_fail = 101i32; return false }
     if w.raw.len() != (w.width * w.height).to_u64() { w.gpu_fail = 102i32; return false }
-    if !w.gpu_init() { w.gpu_fail = 103i32; return false }
+    if !w.base_solid || !w.gpu_init() { w.gpu_fail = 103i32; return false }
     let t0 = WinWindow.tick_count()
     if w.gpu_w != w.width || w.gpu_h != w.height {
         gpu_release(w.gpu_rtv)
         w.gpu_rtv = 0u64
         gpu_release(w.gpu_content_tex)
         gpu_release(w.gpu_content_srv)
-        gpu_release(w.gpu_base_tex)
-        gpu_release(w.gpu_base_srv)
+        gpu_release(w.gpu_off_tex)
+        gpu_release(w.gpu_staging)
+        w.gpu_off_tex = 0u64
+        w.gpu_staging = 0u64
         w.gpu_content_tex = 0u64
         w.gpu_content_srv = 0u64
-        w.gpu_base_tex = 0u64
-        w.gpu_base_srv = 0u64
-        w.gpu_base_capture = 0u64
-        let _ = heimdall_blood.win_apps.WinApps.com_resize(gpu_slot(w.gpu_swap, 12u64), w.gpu_swap, 2u32, w.width.to_u32(), w.height.to_u32(), 87u32, 0u32)
+        if w.gpu_swap != 0u64 { let _ = heimdall_blood.win_apps.WinApps.com_resize(gpu_slot(w.gpu_swap, 12u64), w.gpu_swap, 2u32, w.width.to_u32(), w.height.to_u32(), 87u32, 0u32) }
         w.gpu_w = w.width
         w.gpu_h = w.height
     }
@@ -2199,28 +2412,28 @@ fn Window.gpu_present(mut w: Window) -> bool needs { WinWindow, heimdall_blood.w
         w.gpu_content_tex = made.0
         w.gpu_content_srv = made.1
     }
-    if w.gpu_base_tex == 0u64 {
-        let made = w.gpu_make_texture(w.width, w.height, false)
-        if made.0 == 0u64 { w.gpu_fail = 112i32; return false }
-        w.gpu_base_tex = made.0
-        w.gpu_base_srv = made.1
-        w.gpu_base_capture = 0u64
-    }
     let n = (w.width * w.height).to_u64()
     if w.present_frame.len() != n { w.present_frame = Vec.filled(n, 0u32) }
-    if w.gpu_base_capture != w.capture_id && w.base_solid {
-        let i: u64 = 0u64
-        while i < n {
-            w.present_frame[i] = w.base_px
-            i += 1u64
-        }
-        heimdall_blood.win_apps.WinApps.com_update(gpu_slot(w.gpu_ctx, 48u64), w.gpu_ctx, w.gpu_base_tex, 0u32, 0u64, w.present_frame.view_of(), (w.width * 4i32).to_u32(), 0u32)
-        w.gpu_base_capture = w.capture_id
-    } else if w.gpu_base_capture != w.capture_id && w.glass_frame.len() == n {
-        heimdall_blood.win_apps.WinApps.com_update(gpu_slot(w.gpu_ctx, 48u64), w.gpu_ctx, w.gpu_base_tex, 0u32, 0u64, w.glass_frame.view_of(), (w.width * 4i32).to_u32(), 0u32)
-        w.gpu_base_capture = w.capture_id
-    }
     let _ = WinWindow.mem_read32(mut w.present_frame, w.back_bits, n * 4u64)
+    // Alpha byte 255 = icon pixel (kept opaque by the shader).
+    let ir: u64 = 0u64
+    while ir + 3u64 < w.icon_rects.len() {
+        let iy = w.icon_rects[ir + 1u64]
+        let end = iy + w.icon_rects[ir + 3u64]
+        while iy < end {
+            let ix = w.icon_rects[ir]
+            let ix_end = ix + w.icon_rects[ir + 2u64]
+            while ix < ix_end {
+                if ix >= 0i32 && ix < w.width && iy >= 0i32 && iy < w.height {
+                    let at = (iy * w.width + ix).to_u64()
+                    w.present_frame[at] = w.present_frame[at] | 4278190080u32
+                }
+                ix += 1i32
+            }
+            iy += 1i32
+        }
+        ir += 4u64
+    }
     heimdall_blood.win_apps.WinApps.com_update(gpu_slot(w.gpu_ctx, 48u64), w.gpu_ctx, w.gpu_content_tex, 0u32, 0u64, w.present_frame.view_of(), (w.width * 4i32).to_u32(), 0u32)
     // GlassParams (original layout, 32 floats).
     let scale = w.dpi.to_f32() / 96.0f32
@@ -2234,21 +2447,23 @@ fn Window.gpu_present(mut w: Window) -> bool needs { WinWindow, heimdall_blood.w
     let sw = (w.width.to_f32() - margin * 2.0f32) * zoom
     let sh = panel_h.to_f32() * zoom
     let light = w.glass_light
-    let params: [f32; 32] = [
+    let params: [f32; 36] = [
         w.width.to_f32(), w.height.to_f32(), scale, if light { 0.0f32 } else { 1.0f32 },
         sx, sy, sw, sh,
-        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        w.sel_x.to_f32(), w.sel_y.to_f32(), w.sel_w.to_f32(), w.sel_h.to_f32(),
         if light { 0.985f32 } else { 0.06f32 }, if light { 0.985f32 } else { 0.065f32 },
         if light { 0.99f32 } else { 0.08f32 }, if light { 0.12f32 } else { 0.30f32 },
-        0.5f32, 0.5f32, 0.5f32, 1.0f32,
-        w.glass_radius.to_f32() * zoom, 12.0f32 * scale, 0.0f32,
+        chan(w.base_px, 16u32).to_f32() / 255.0f32, chan(w.base_px, 8u32).to_f32() / 255.0f32,
+        chan(w.base_px, 0u32).to_f32() / 255.0f32, 1.0f32,
+        w.glass_radius.to_f32() * zoom, w.sel_radius.to_f32(), if w.sel_h > 0i32 { 1.0f32 } else { 0.0f32 },
         w.present_opacity.to_f32() / 1000.0f32,
         -0.0995f32, -0.995f32, 1.0f32, 26.0f32,
-        w.width.to_f32(), w.height.to_f32(), 4.6f32, 1.0f32,
+        w.width.to_f32(), w.height.to_f32(), 4.8f32, 1.0f32,
+        w.list_top.to_f32(), 0.45f32, 0.0f32, 0.0f32,
     ]
     let mapped: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
     if heimdall_blood.win_apps.WinApps.com_map(gpu_slot(w.gpu_ctx, 14u64), w.gpu_ctx, w.gpu_cb, 0u32, 4u32, 0u32, mut mapped) < 0i32 { w.gpu_fail = 113i32; return false }
-    let _ = WinWindow.mem_writef(mapped[0], params, 128u64)
+    let _ = WinWindow.mem_writef(mapped[0], params, 144u64)
     heimdall_blood.win_apps.WinApps.com_unmap(gpu_slot(w.gpu_ctx, 15u64), w.gpu_ctx, w.gpu_cb, 0u32)
     let views: [u64; 1] = [w.gpu_rtv]
     heimdall_blood.win_apps.WinApps.com_om(gpu_slot(w.gpu_ctx, 33u64), w.gpu_ctx, 1u32, views, 0u64)
@@ -2261,8 +2476,8 @@ fn Window.gpu_present(mut w: Window) -> bool needs { WinWindow, heimdall_blood.w
     heimdall_blood.win_apps.WinApps.com_setshader(gpu_slot(w.gpu_ctx, 9u64), w.gpu_ctx, w.gpu_ps, 0u64, 0u32)
     let cbs: [u64; 1] = [w.gpu_cb]
     heimdall_blood.win_apps.WinApps.com_setcb(gpu_slot(w.gpu_ctx, 16u64), w.gpu_ctx, 0u32, 1u32, cbs)
-    let srvs: [u64; 3] = [w.gpu_back_srv, w.gpu_content_srv, w.gpu_base_srv]
-    heimdall_blood.win_apps.WinApps.com_setsrv(gpu_slot(w.gpu_ctx, 8u64), w.gpu_ctx, 0u32, 3u32, srvs)
+    let srvs: [u64; 2] = [w.gpu_back_srv, w.gpu_content_srv]
+    heimdall_blood.win_apps.WinApps.com_setsrv(gpu_slot(w.gpu_ctx, 8u64), w.gpu_ctx, 0u32, 2u32, srvs)
     let samplers: [u64; 1] = [w.gpu_sampler]
     heimdall_blood.win_apps.WinApps.com_setsrv(gpu_slot(w.gpu_ctx, 10u64), w.gpu_ctx, 0u32, 1u32, samplers)
     heimdall_blood.win_apps.WinApps.com_draw(gpu_slot(w.gpu_ctx, 13u64), w.gpu_ctx, 3u32, 0u32)
@@ -2294,6 +2509,7 @@ fn Window.gpu_present(mut w: Window) -> bool needs { WinWindow, heimdall_blood.w
         row += 1i32
     }
     heimdall_blood.win_apps.WinApps.com_unmap(gpu_slot(w.gpu_ctx, 15u64), w.gpu_ctx, w.gpu_staging, 0u32)
+    if w.offscreen { return true }
     if w.layer_dc == 0u64 || w.layer_w != w.width || w.layer_h != w.height {
         if w.layer_dc != 0u64 {
             let _ = WinWindow.select_object(w.layer_dc, w.layer_old)

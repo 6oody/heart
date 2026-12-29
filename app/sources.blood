@@ -153,9 +153,7 @@ pub fn system_commands() -> Vec<CommandEntry> {
     add_command(mut rows, "Windows Settings", "windows settings system settings open settings app", "windows-settings", false)
     add_command(mut rows, "Heart Settings", "heart settings preferences options hotkey theme", "settings", true)
     add_command(mut rows, "Open config file", "open config file config toml edit configuration", "open-config", true)
-    add_command(mut rows, "Rebuild file index", "rebuild file index reindex rescan files", "rebuild-index", true)
     add_command(mut rows, "Check for updates", "check for updates update heart new version", "check-updates", true)
-    add_command(mut rows, "Import Flow Launcher web searches", "import flow launcher web searches flow custom search", "import-flow", true)
     add_command(mut rows, "Quit Heart", "quit heart exit close launcher", "quit", true)
     rows
 }

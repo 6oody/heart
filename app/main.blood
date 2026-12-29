@@ -62,18 +62,25 @@ pub fn main() -> u8 needs { std.sys.Env } {
         heimdall_blood.win_apps.WinApps,
         heimdall_blood.win_index.WinIndex,
         heimdall_blood.win_sys.WinSys,
+        heimdall_blood.store.Mem,
+        heimdall_blood.work.Threads,
     } {
         for arg in args {
             if arg == "--service" {
                 return if heimdall_blood.win_index.service_run() { 0u8 } else { 1u8 }
             }
-            if arg == "--install-service" {
-                let exe = if args.len() > 1u64 { args[1u64] } else { "heart.exe" }
-                return if heimdall_blood.win_index.service_install(exe) { 0u8 } else { 1u8 }
-            }
+            if arg == "--install-service" { return heimdall_blood.win_index.service_install().to_u8() }
             if arg == "--uninstall-service" {
                 return if heimdall_blood.win_index.service_uninstall() { 0u8 } else { 1u8 }
             }
+        }
+        // Development: serve or build index files without the service.
+        if args.len() > 1u64 && args[0u64] == "index-serve" {
+            return if heimdall_blood.win_index.serve_console(args[1u64]) { 0u8 } else { 1u8 }
+        }
+        if args.len() > 1u64 && args[0u64] == "index-time" { return (heimdall_blood.win_index.time_searches(args[1u64], 5u64) % 2u64).to_u8() }
+        if args.len() > 3u64 && args[0u64] == "index-import" {
+            return if heimdall_blood.win_index.import_dump(args[1u64], args[2u64], args[3u64].byte(0u64)) > 0u64 { 0u8 } else { 1u8 }
         }
         heimdall_blood.launcher.run()
     } }

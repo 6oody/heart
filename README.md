@@ -1,62 +1,72 @@
 # Heart 🫀
 
-A fast, lightweight launcher for Windows, written in Blood.
+A fast, light launcher for Windows with the look of macOS Spotlight, written in Blood.
 
-Press **Home** anywhere and start typing — Heart finds and opens your apps
-and files instantly, from a liquid-glass panel that floats over your desktop.
+Press **Home** anywhere and start typing. Heart finds and opens your apps and files from a
+liquid-glass panel that floats over your desktop.
 
 ![Heart logo](heart-256.png)
 
-## Features
+## What it does
 
-- **Home hotkey** — one keypress opens Heart from anywhere; press it again
-  (or `Esc`) to dismiss it.
-- **Instant search** — fuzzy matching over installed apps and indexed files,
-  ranked by how often and how recently you open them.
-- **Liquid glass** — a real-time glass panel rendered with a Direct3D 11
-  HLSL shader over a captured desktop backdrop, with refraction, blur, and
-  rounded corners. Degrades gracefully to a solid panel on battery saver or
-  remote sessions.
-- **Built-in extras** — quick maths, web searches, and system commands,
-  straight from the search box.
-- **Lightweight** — a small native binary, no Electron, no telemetry. The
-  only network activity is checking for updates.
-- **Keyboard first** — `↑`/`↓` to move, `Enter` to open, `Esc` to close.
+| Type | |
+|---|---|
+| `chr`, `vsc` | Apps by name or initials |
+| `report ext:pdf`, `holiday type:image` | Files on every drive, with `in:`, `-in:`, `size:>100mb`, `mod:week` |
+| `bluetooth` | Windows settings |
+| `2^10 * 3`, `b64 hello` | Calculator and Base64, Enter copies |
+| `>` | Switch between open windows |
+| `g rust lifetimes` | Web search (`g`, `ddg`, `yt`, `gh`, `wiki`) |
+| `note call the dentist` | Add a line to a Markdown notes file |
+| `settings` | Heart Settings: appearance, login, recent items, updates, file search |
+| `?` | Every filter and prefix |
 
-## Status
+| Key | |
+|---|---|
+| Home | Open or close Heart |
+| Down on an empty bar | Recent items and all apps |
+| Tab or Right | Take the suggested rest of the name |
+| Shift + Space | Preview beside the list |
+| Ctrl (held) | Show full paths |
+| Enter, Ctrl + Enter, Ctrl + Shift + Enter | Open, show in Explorer, run as administrator |
+| Ctrl + C | Copy the selected text, or the result's path |
 
-Heart is in active development. It is a Blood reimplementation and rename of
-the Heimdall launcher (see Credits); the portable core (search, ranking,
-index, calculator) is ported and tested, and the Windows layer (glass
-window, global hotkey, file indexer) is being wired up. Expect rough edges
-until the first release.
+## Install
 
-## Usage
+1. Put `heart.exe` in a folder of your own and start it. It stays in the tray.
+2. For file search, type `settings`, choose **File Search** and press Enter. Windows asks once for
+   permission to install the Heart search service.
 
-1. Launch `heart.exe` (it stays resident in the system tray).
-2. Press **Home** to open the launcher.
-3. Type to search, use the arrow keys to pick a result, press `Enter`.
-4. Press `Esc` or **Home** again to hide it.
+Heart checks GitHub for a new version once a day (turn it off in settings). An update is installed
+only when you choose it, and only if its size and SHA-256 match the release and it passes its own
+self-test on your PC.
 
-Right-click the tray icon for Settings, Start with Windows, and Quit.
+## Light
+
+Measured on an i5-3570 with 4.3 million files:
+
+- Hidden: about 20 MB of private memory after a few minutes, and no CPU use.
+- Search service: about 7 to 15 MB of private memory. The index is a memory-mapped file
+  (about 100 MB on disk), so Windows can take its pages back at any time.
+- A search over all files takes roughly 20 to 45 ms for most queries.
+
+## Privacy and safety
+
+No telemetry. The search service runs as SYSTEM because reading the NTFS file table needs it, so its
+program and index live in Program Files, where only administrators can change them.
+
+## Build
+
+Needs Blood 0.0.25, Clang and the Windows SDK. `bash build-pc.sh` builds and `bash build-pc.sh test`
+tests on the owner's PC (adjust the paths at its top); `build-heart.sh` cross-builds from Linux.
+After changing `app/glass.hlsl`, run `python tools/compile_shader.py`. See `HANDOFF.md` for the design.
 
 ## Credits & licenses
 
-- **Heimdall** — Heart is based on
-  [Heimdall](https://github.com/Kryzern/Heimdall) by Ethan Dsouza (Kryzern),
-  licensed under the MIT License. In particular, the liquid-glass
-  Direct3D 11 HLSL shader (`glass.hlsl`) and the launcher design originate
-  from Heimdall; its copyright and permission notices are retained as the
-  MIT License requires.
-- **Logo** — the anatomical-heart artwork is Microsoft's
-  [Fluent Emoji](https://github.com/microsoft/fluentui-emoji) "Anatomical
-  heart" (3D), © Microsoft Corporation, used under the MIT License. An
-  alternative mark from Google's
-  [Noto Emoji](https://github.com/googlefonts/noto-emoji) (Apache License
-  2.0) is kept alongside it. See `SOURCE.md` in the assets folder for exact
-  source files and license texts. No Apple artwork is used.
+- **Heimdall**: Heart began as a port of [Heimdall](https://github.com/Kryzern/Heimdall) by Ethan
+  Dsouza (Kryzern), MIT License. The liquid-glass shader (`glass.hlsl`) and the launcher design come
+  from it; its copyright and permission notices are kept.
+- **Logo**: drawn by the owner of this repository. Version 0.1.0 used the anatomical heart from
+  Microsoft's Fluent Emoji (MIT, see `NOTICE-fluent-emoji.txt`).
 
-## License
-
-MIT — see `LICENSE`. Third-party components retain their own licenses as
-noted above.
+MIT, see `LICENSE`.

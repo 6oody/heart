@@ -1,0 +1,280 @@
+namespace heimdall_blood.mft
+
+// The NTFS master file table, read as raw records. Asking Windows for it
+// (FSCTL_ENUM_USN_DATA) takes minutes on a hard disk because it reads the
+// table in small pieces; reading the table's own extents in megabyte blocks
+// takes about as long as the disk needs to stream them.
+//
+// This module only decodes bytes. Every offset comes from the disk, so every
+// read is checked against the record's length.
+
+const NONE: u64 = 0xffffffffffffffffu64
+const RECORD: u64 = 0xffffffffffffu64
+
+fn u16_at(b: [u8], at: u64) -> u64 { if at + 2u64 > b.len() { 0u64 } else { std.bytes.load_u16_le(b, at).to_u64() } }
+fn u32_at(b: [u8], at: u64) -> u64 { if at + 4u64 > b.len() { 0u64 } else { std.bytes.load_u32_le(b, at).to_u64() } }
+fn u64_at(b: [u8], at: u64) -> u64 { if at + 8u64 > b.len() { 0u64 } else { std.bytes.load_u64_le(b, at) } }
+
+/// Is this a complete record? Checks the signature and puts back the last two
+/// bytes of every sector, which NTFS replaces to detect torn writes.
+pub fn mend(mut b: [u8], sector: u64) -> bool {
+    if b.len() < 48u64 || sector < 256u64 || b[0u64] != 70u8 || b[1u64] != 73u8 || b[2u64] != 76u8 || b[3u64] != 69u8 { return false }
+    let at = u16_at(b, 4u64)
+    let n = u16_at(b, 6u64)
+    if n < 2u64 || at + n * 2u64 > b.len() || (n - 1u64) * sector > b.len() { return false }
+    let i: u64 = 1u64
+    while i < n {
+        let end = i * sector - 2u64
+        if b[end] != b[at] || b[end + 1u64] != b[at + 1u64] { return false }
+        b[end] = b[at + i * 2u64]
+        b[end + 1u64] = b[at + i * 2u64 + 1u64]
+        i += 1u64
+    }
+    true
+}
+
+pub struct Record {
+    pub in_use: bool = false
+    pub dir: bool = false
+    pub hidden: bool = false
+    // The record this one continues, 0 for a file's own record.
+    pub base: u64 = 0u64
+    pub parent: u64 = 0u64
+    // UTF-16 name inside the record; units = 0 when it holds none.
+    pub name_at: u64 = 0u64
+    pub units: u64 = 0u64
+}
+
+/// Name, parent and flags of a mended record. The first long name counts; the
+/// 8.3 alias is skipped.
+pub fn read(b: [u8]) -> Record {
+    let flags = u16_at(b, 22u64)
+    let r = Record { in_use: flags & 1u64 != 0u64, dir: flags & 2u64 != 0u64, base: u64_at(b, 32u64) & RECORD }
+    if !r.in_use { return r }
+    let at = u16_at(b, 20u64)
+    while at + 24u64 <= b.len() {
+        let kind = u32_at(b, at)
+        let len = u32_at(b, at + 4u64)
+        if kind == 0xffffffffu64 || len < 24u64 || at + len > b.len() { break }
+        // Attributes come in order of type; names are 0x30.
+        if kind > 0x30u64 { break }
+        let body = at + u16_at(b, at + 20u64)
+        if b[at + 8u64] == 0u8 {
+            if kind == 0x10u64 && body + 36u64 <= at + len {
+                r.hidden = u32_at(b, body + 32u64) & 2u64 != 0u64
+            } else if kind == 0x30u64 && body + 66u64 <= at + len {
+                let units = b[body + 64u64].to_u64()
+                if b[body + 65u64] != 2u8 && units > 0u64 && body + 66u64 + units * 2u64 <= at + len {
+                    r.parent = u64_at(b, body) & RECORD
+                    r.name_at = body + 66u64
+                    r.units = units
+                    return r
+                }
+            }
+        }
+        at += len
+    }
+    r
+}
+
+/// A stretch of the table on the volume, in clusters.
+@derive(Copy) pub struct Run { pub vcn: u64 = 0u64, pub lcn: u64 = 0u64, pub count: u64 = 0u64 }
+
+// Little-endian number of `n` bytes, sign-extended when `signed`.
+fn number(b: [u8], at: u64, n: u64, signed: bool) -> i64 {
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n { v = v | (b[at + i].to_u64() << (i * 8u64).to_u32()); i += 1u64 }
+    if signed && n > 0u64 && n < 8u64 && b[at + n - 1u64] >= 128u8 { v = v | (0xffffffffffffffffu64 << (n * 8u64).to_u32()) }
+    v.to_i64()
+}
+
+/// Extents of the unnamed $DATA attribute in a mended record. False when the
+/// list is malformed or has holes, which the file table never has.
+pub fn data_runs(b: [u8], mut runs: Vec<Run>) -> bool {
+    let at = u16_at(b, 20u64)
+    while at + 24u64 <= b.len() {
+        let kind = u32_at(b, at)
+        let len = u32_at(b, at + 4u64)
+        if kind == 0xffffffffu64 || len < 24u64 || at + len > b.len() { return true }
+        if kind == 0x80u64 && b[at + 9u64] == 0u8 {
+            if b[at + 8u64] == 0u8 || len < 64u64 { return false }
+            let vcn = u64_at(b, at + 16u64)
+            let lcn: i64 = 0i64
+            let p = at + u16_at(b, at + 32u64)
+            let end = at + len
+            while p < end && b[p] != 0u8 {
+                let size = (b[p] & 15u8).to_u64()
+                let step = (b[p] >> 4u8).to_u64()
+                if size == 0u64 || size > 8u64 || step == 0u64 || step > 8u64 || p + 1u64 + size + step > end { return false }
+                let count = number(b, p + 1u64, size, false)
+                lcn = lcn.wrapping_add(number(b, p + 1u64 + size, step, true))
+                if count <= 0i64 || lcn < 0i64 { return false }
+                runs.push(Run { vcn, lcn: lcn.to_u64(), count: count.to_u64() })
+                vcn += count.to_u64()
+                p += 1u64 + size + step
+            }
+        }
+        at += len
+    }
+    true
+}
+
+/// Records holding more of the table's extents, from its attribute list
+/// (`list` = the list's own bytes).
+pub fn listed_records(list: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 0u64
+    while at + 26u64 <= list.len() {
+        let len = u16_at(list, at + 4u64)
+        if len < 26u64 { break }
+        if u32_at(list, at) == 0x80u64 {
+            let rec = u64_at(list, at + 16u64) & RECORD
+            if rec != 0u64 && !out.contains(rec) { out.push(rec) }
+        }
+        at += len
+    }
+    out
+}
+
+/// The attribute list of a mended record: its bytes when they are inside the
+/// record, else (extents, length). (.None, [], 0) when there is none.
+pub fn attribute_list(b: [u8]) -> (Option<Vec<u8>>, Vec<Run>, u64) {
+    let runs: Vec<Run> = []
+    let at = u16_at(b, 20u64)
+    while at + 24u64 <= b.len() {
+        let kind = u32_at(b, at)
+        let len = u32_at(b, at + 4u64)
+        if kind == 0xffffffffu64 || len < 24u64 || at + len > b.len() { break }
+        if kind == 0x20u64 {
+            if b[at + 8u64] == 0u8 {
+                let from = at + u16_at(b, at + 20u64)
+                let n = u32_at(b, at + 16u64)
+                if from + n > at + len { break }
+                return (.Some(b[from..from + n].to_vec()), runs, 0u64)
+            }
+            if len < 64u64 { break }
+            // Decode through data_runs on a copy whose type says $DATA.
+            let copy: Vec<u8> = b.to_vec()
+            copy[at] = 0x80u8
+            let _ = data_runs(copy.view_of()[0u64..at + len], mut runs)
+            let first: Vec<Run> = []
+            let clusters: u64 = 0u64
+            for r in runs { if r.vcn == clusters { first.push(r); clusters += r.count } }
+            return (.None, first, u64_at(b, at + 48u64))
+        }
+        at += len
+    }
+    (.None, runs, 0u64)
+}
+
+/// Sort extents and check that they cover the table without gaps.
+pub fn complete(mut runs: Vec<Run>, clusters: u64) -> bool {
+    runs.sort_by { (a: Run, b: Run) -> std.Ordering => a.vcn.cmp(b.vcn) }
+    let next: u64 = 0u64
+    for r in runs {
+        if r.vcn != next { return false }
+        next += r.count
+    }
+    next >= clusters
+}
+
+/// Volume offset of byte `at` of the table.
+pub fn place(runs: Vec<Run>, at: u64, cluster: u64) -> u64 {
+    let vcn = at / cluster
+    for r in runs { if vcn >= r.vcn && vcn < r.vcn + r.count { return (r.lcn + vcn - r.vcn) * cluster + at % cluster } }
+    NONE
+}
+
+// ---- tests ----
+
+fn put(mut b: Vec<u8>, at: u64, v: u64, n: u64) {
+    for i in 0u64..n { b[at + i] = ((v >> (i * 8u64).to_u32()) & 255u64).to_u8() }
+}
+
+// A 1024-byte record with standard information, an 8.3 name and a long name.
+fn sample(name: str, dir: bool) -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(1024u64, 0u8)
+    put(mut b, 0u64, 0x454c4946u64, 4u64)
+    put(mut b, 4u64, 48u64, 2u64)
+    put(mut b, 6u64, 3u64, 2u64)
+    put(mut b, 20u64, 56u64, 2u64)
+    put(mut b, 22u64, if dir { 3u64 } else { 1u64 }, 2u64)
+    let at: u64 = 56u64
+    put(mut b, at, 0x10u64, 4u64)
+    put(mut b, at + 4u64, 96u64, 4u64)
+    put(mut b, at + 20u64, 24u64, 2u64)
+    put(mut b, at + 24u64 + 32u64, 2u64, 4u64)
+    at += 96u64
+    for pass in ["OLD~1", name.clone()] {
+        let units = std.sys.utf8_to_utf16_nul(pass)
+        let n = units.len() - 1u64
+        let len = (24u64 + 66u64 + n * 2u64 + 7u64) / 8u64 * 8u64
+        put(mut b, at, 0x30u64, 4u64)
+        put(mut b, at + 4u64, len, 4u64)
+        put(mut b, at + 20u64, 24u64, 2u64)
+        put(mut b, at + 24u64, 0x0007000000000321u64, 8u64)
+        b[at + 24u64 + 64u64] = n.to_u8()
+        b[at + 24u64 + 65u64] = if pass == name { 1u8 } else { 2u8 }
+        for i in 0u64..n { put(mut b, at + 90u64 + i * 2u64, units[i].to_u64(), 2u64) }
+        at += len
+    }
+    put(mut b, at, 0xffffffffu64, 4u64)
+    // Update sequence: number 9, real sector ends kept in the array.
+    put(mut b, 48u64, 9u64, 2u64)
+    put(mut b, 50u64, u16_at(b.view_of(), 510u64), 2u64)
+    put(mut b, 52u64, u16_at(b.view_of(), 1022u64), 2u64)
+    put(mut b, 510u64, 9u64, 2u64)
+    put(mut b, 1022u64, 9u64, 2u64)
+    b
+}
+
+test "mft record: long name, parent, flags" {
+    let b = sample("Quarterly report.docx", false)
+    assert mend(mut b, 512u64)
+    let r = read(b.view_of())
+    assert r.in_use && !r.dir && r.hidden && r.base == 0u64
+    assert r.parent == 0x321u64
+    assert r.units == 21u64
+    assert u16_at(b.view_of(), r.name_at) == 81u64
+    let torn = sample("a", true)
+    torn[1022u64] = 1u8
+    assert !mend(mut torn, 512u64)
+    // Random damage never reads outside the record.
+    let seed: u64 = 1u64
+    for _ in 0u64..3000u64 {
+        let c = sample("x.txt", true)
+        seed = (seed * 48271u64) % 2147483647u64
+        c[seed % 1024u64] = (seed >> 8u32 & 255u64).to_u8()
+        seed = (seed * 48271u64) % 2147483647u64
+        c[seed % 300u64] = (seed >> 8u32 & 255u64).to_u8()
+        if mend(mut c, 512u64) {
+            let x = read(c.view_of())
+            assert x.name_at + x.units * 2u64 <= 1024u64
+            let runs: Vec<Run> = []
+            let _ = data_runs(c.view_of(), mut runs)
+            let _ = attribute_list(c.view_of())
+        }
+    }
+}
+
+test "mft extents" {
+    let b: Vec<u8> = Vec.filled(256u64, 0u8)
+    put(mut b, 20u64, 56u64, 2u64)
+    put(mut b, 56u64, 0x80u64, 4u64)
+    put(mut b, 60u64, 80u64, 4u64)
+    b[64u64] = 1u8
+    put(mut b, 56u64 + 32u64, 64u64, 2u64)
+    // 0x30 clusters at 0x1000, then 0x10 clusters 0x200 further back.
+    let bytes = [0x21u8, 0x30u8, 0x00u8, 0x10u8, 0x21u8, 0x10u8, 0x00u8, 0xfeu8, 0u8]
+    for i in 0u64..9u64 { b[120u64 + i] = bytes[i] }
+    put(mut b, 136u64, 0xffffffffu64, 4u64)
+    let runs: Vec<Run> = []
+    assert data_runs(b.view_of(), mut runs)
+    assert runs.len() == 2u64
+    assert runs[0u64].lcn == 0x1000u64 && runs[0u64].count == 0x30u64
+    assert runs[1u64].lcn == 0xe00u64 && runs[1u64].vcn == 0x30u64
+    assert complete(mut runs, 0x40u64)
+    assert !complete(mut runs, 0x41u64)
+    assert place(runs, 0x31u64 * 4096u64 + 5u64, 4096u64) == 0xe01u64 * 4096u64 + 5u64
+}

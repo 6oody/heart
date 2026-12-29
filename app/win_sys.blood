@@ -507,6 +507,14 @@ pub fn file_mtime_ticks(path: str) -> Option<u64> needs { WinSys } {
 // HTTPS GET of a text body; .None on any failure or non-200 status.
 // WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY = 4, WINHTTP_FLAG_SECURE = 0x00800000.
 pub fn https_get_text(host: str, path: str) -> Option<str> needs { WinSys } {
+    let body = https_get(host, path, 4194304u64) ?? return .None
+    .Some(std.text.from_utf8(body) catch { std.Malformed { .. } => return .None })
+}
+
+/// HTTPS GET of up to `most` bytes; .None on any failure, a status other than
+/// 200, or a longer body. WinHTTP checks the certificate and follows only
+/// HTTPS redirects from HTTPS.
+pub fn https_get(host: str, path: str, most: u64) -> Option<Vec<u8>> needs { WinSys } {
     let session = WinSys.win_http_open(utf16z("Heart"), 4u32, .None, .None, 0u32)
     if session == 0u64 { return .None }
     let _ = WinSys.win_http_set_timeouts(session, 5000i32, 5000i32, 5000i32, 10000i32)
@@ -522,15 +530,15 @@ pub fn https_get_text(host: str, path: str) -> Option<str> needs { WinSys } {
         let _ = WinSys.win_http_close_handle(session)
         return .None
     }
-    let headers = utf16z("Accept: application/vnd.github+json\r\nUser-Agent: Heart\r\n")
-    let body = fetch_body(request, headers)
+    let headers = utf16z("User-Agent: Heart\r\n")
+    let body = fetch_body(request, headers, most)
     let _ = WinSys.win_http_close_handle(request)
     let _ = WinSys.win_http_close_handle(connect)
     let _ = WinSys.win_http_close_handle(session)
     body
 }
 
-priv fn fetch_body(request: u64, headers: Vec<u16>) -> Option<str> needs { WinSys } {
+priv fn fetch_body(request: u64, headers: Vec<u16>, most: u64) -> Option<Vec<u8>> needs { WinSys } {
     if WinSys.win_http_send_request(request, .Some(headers), 4294967295u32, 0u64, 0u32, 0u32, 0u64) == 0i32 {
         return .None
     }
@@ -551,9 +559,9 @@ priv fn fetch_body(request: u64, headers: Vec<u16>) -> Option<str> needs { WinSy
     while WinSys.win_http_read_data(request, mut chunk, 8192u32, mut read_count) != 0i32
         && read_count[0u64] > 0u32 {
         out.push_bytes(chunk[0u64..read_count[0u64].to_u64()])
-        if out.len() > 4194304u64 { break }
+        if out.len() > most { return .None }
     }
-    try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+    .Some(std.bytes.Bytes.into_vec(move out))
 }
 
 // Raw releases/latest JSON; tag/asset parsing lives with the updater.

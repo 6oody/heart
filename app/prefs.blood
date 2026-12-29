@@ -1,0 +1,306 @@
+namespace heimdall_blood.prefs
+
+// Settings, recent items and version numbers: plain text in, values out.
+// Reading and writing the files is the caller's job.
+
+pub const VERSION: str = "0.3.0"
+
+@derive(Copy, Eq) pub enum Theme { Auto, Light, Dark }
+
+pub struct Prefs {
+    pub theme: Theme = .Auto
+    pub recents: bool = true
+    pub updates: bool = true
+    // Unix day of the last automatic update check.
+    pub checked: u64 = 0u64
+}
+
+pub fn parse(text: str) -> Prefs {
+    let p = Prefs {}
+    for line in text.lines() {
+        let t = line.trim()
+        let at = t.find("=") catch { std.NotFound { .. } => continue }
+        if t.starts_with("#") { continue }
+        let key = t[0u64..at].trim()
+        let value = t[at + 1u64..t.len()].trim().replace("\"", "")
+        match key {
+            "theme" => p.theme = if value == "light" { .Light } else if value == "dark" { .Dark } else { .Auto },
+            "recent-items" => p.recents = value != "off",
+            "updates" => p.updates = value != "off",
+            "last-update-check" => p.checked = number(value),
+            _ => {},
+        }
+    }
+    p
+}
+
+pub fn show(p: Prefs) -> str {
+    let theme = match p.theme { .Auto => "auto", .Light => "light", .Dark => "dark" }
+    let recents = if p.recents { "on" } else { "off" }
+    let updates = if p.updates { "on" } else { "off" }
+    "# Heart settings. The settings page (type \"settings\") edits these.\n# theme: auto, light or dark\ntheme = \"$theme\"\n# recent-items: on or off\nrecent-items = \"$recents\"\n# updates: on or off (one check of GitHub a day)\nupdates = \"$updates\"\nlast-update-check = ${p.checked}\n"
+}
+
+fn number(s: str) -> u64 {
+    std.num.parse_u64(s) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+}
+
+// ---- recent items ----
+
+pub struct Recent {
+    pub path: str = ""
+    pub title: str = ""
+    // Id in shell:AppsFolder for apps, "" for files.
+    pub app_id: str = ""
+    pub label: str = ""
+    pub count: u64 = 0u64
+    pub last: u64 = 0u64
+}
+
+pub const RECENT_MOST: u64 = 200u64
+
+// Tabs and line breaks cannot appear in Windows paths; drop them elsewhere.
+fn clean(s: str) -> str { s.replace("\t", " ").replace("\n", " ").replace("\r", " ") }
+
+pub fn parse_recents(text: str) -> Vec<Recent> {
+    let out: Vec<Recent> = []
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() < 6u64 || f[2u64].len() == 0u64 || out.len() >= RECENT_MOST { continue }
+        out.push(Recent {
+            count: number(f[0u64]), last: number(f[1u64]),
+            path: f[2u64].clone(), title: f[3u64].clone(), app_id: f[4u64].clone(), label: f[5u64].clone(),
+        })
+    }
+    out
+}
+
+pub fn show_recents(items: Vec<Recent>) -> str {
+    let out = std.bytes.Bytes.new()
+    for r in items {
+        out.push_str("${r.count}\t${r.last}\t${clean(r.path)}\t${clean(r.title)}\t${clean(r.app_id)}\t${clean(r.label)}\n")
+    }
+    out.to_str() ?? ""
+}
+
+/// Note a launch: newest first, oldest dropped past RECENT_MOST.
+pub fn remember(mut items: Vec<Recent>, move item: Recent, now: u64) {
+    let kept: Vec<Recent> = []
+    let count: u64 = 1u64
+    for r in items {
+        if r.path == item.path { count = r.count + 1u64 } else if kept.len() + 1u64 < RECENT_MOST { kept.push(r.clone()) }
+    }
+    item.count = count
+    item.last = now
+    let out: Vec<Recent> = [move item]
+    for r in move kept { out.push(move r) }
+    items = move out
+}
+
+/// Extra score for something opened before: how often and how lately.
+pub fn boost(items: Vec<Recent>, path: str, now: u64) -> i64 {
+    for r in items {
+        if r.path == path {
+            let days = if now > r.last { (now - r.last) / 86400u64 } else { 0u64 }
+            let fresh: i64 = if days < 1u64 { 60i64 } else if days < 7u64 { 40i64 } else if days < 30u64 { 20i64 } else { 5i64 }
+            return fresh + std.num.min(r.count, 10u64).to_i64() * 9i64
+        }
+    }
+    0i64
+}
+
+// ---- versions ----
+
+fn part(v: str, i: u64) -> u64 {
+    let bare = if v.starts_with("v") { v[1u64..v.len()].clone() } else { v.clone() }
+    let parts = bare.split(".")
+    if i >= parts.len() { 0u64 } else { number(parts[i]) }
+}
+
+/// Is version `a` ("v0.3.1") later than `b`?
+pub fn newer(a: str, b: str) -> bool {
+    for i in 0u64..3u64 {
+        if part(a, i) != part(b, i) { return part(a, i) > part(b, i) }
+    }
+    false
+}
+
+pub struct Release {
+    pub version: str = ""
+    pub url: str = ""
+    pub size: u64 = 0u64
+    // Lowercase hex, "" when GitHub gave none.
+    pub sha256: str = ""
+}
+
+/// The heart.exe of a GitHub "latest release" answer.
+pub fn parse_release(json: str) -> Option<Release> {
+    try {
+        let top = std.json.Cursor.new(json)
+        let version = top.field("tag_name")?.as_str()?
+        let raw = top.field("assets")?.raw()?
+        // Asset objects: decode the few fields by hand from each element.
+        for a in std.json.decode<Vec<Asset>>(std.text.from_utf8_slice(raw)?)? {
+            if a.name == "heart.exe" {
+                let digest = a.digest ?? ""
+                return .Some(Release {
+                    version, url: a.browser_download_url.clone(), size: a.size,
+                    sha256: if digest.starts_with("sha256:") { digest[7u64..digest.len()].clone() } else { "" },
+                })
+            }
+        }
+        .None
+    } catch { std.json.Bad { .. } => .None, std.Malformed { .. } => .None }
+}
+
+@derive(std.Json) struct Asset {
+    name: str = ""
+    size: u64 = 0u64
+    browser_download_url: str = ""
+    digest: Option<str> = .None
+}
+
+// ---- text field ----
+
+/// A one-line text field: caret and selection anchor are byte offsets, always
+/// on character boundaries.
+pub struct Field {
+    pub text: str = ""
+    pub caret: u64 = 0u64
+    pub anchor: u64 = 0u64
+}
+
+pub fn Field.set(mut f: Field, text: str) {
+    f.text = text.clone()
+    f.caret = text.len()
+    f.anchor = f.caret
+}
+
+pub fn Field.range(f: Field) -> (u64, u64) {
+    if f.caret < f.anchor { (f.caret, f.anchor) } else { (f.anchor, f.caret) }
+}
+
+pub fn Field.selected(f: Field) -> str {
+    let r = f.range()
+    f.text[r.0..r.1].clone()
+}
+
+/// Replace the selection (or insert at the caret).
+pub fn Field.insert(mut f: Field, text: str, most: u64) {
+    let r = f.range()
+    let room = most - std.num.min(most, f.text.len() - (r.1 - r.0))
+    let add = text[0u64..text.floor_char_boundary(std.num.min(room, text.len()))].clone()
+    f.text = "${f.text[0u64..r.0]}$add${f.text[r.1..f.text.len()]}"
+    f.caret = r.0 + add.len()
+    f.anchor = f.caret
+}
+
+fn before(t: str, at: u64) -> u64 {
+    if at == 0u64 { 0u64 } else { t.floor_char_boundary(at - 1u64) }
+}
+
+fn after(t: str, at: u64) -> u64 {
+    let i = at + 1u64
+    while i < t.len() && !t.is_char_boundary(i) { i += 1u64 }
+    std.num.min(i, t.len())
+}
+
+fn word_before(t: str, at: u64) -> u64 {
+    let i = at
+    while i > 0u64 && t.byte(i - 1u64) == 32u8 { i -= 1u64 }
+    while i > 0u64 && t.byte(i - 1u64) != 32u8 { i -= 1u64 }
+    i
+}
+
+fn word_after(t: str, at: u64) -> u64 {
+    let i = at
+    while i < t.len() && t.byte(i) != 32u8 { i += 1u64 }
+    while i < t.len() && t.byte(i) == 32u8 { i += 1u64 }
+    i
+}
+
+/// Move the caret one character or word; `keep` extends the selection.
+pub fn Field.step(mut f: Field, back: bool, word: bool, keep: bool) {
+    let r = f.range()
+    if !keep && !word && r.0 != r.1 {
+        f.caret = if back { r.0 } else { r.1 }
+    } else {
+        f.caret = if back {
+            if word { word_before(f.text, f.caret) } else { before(f.text, f.caret) }
+        } else {
+            if word { word_after(f.text, f.caret) } else { after(f.text, f.caret) }
+        }
+    }
+    if !keep { f.anchor = f.caret }
+}
+
+pub fn Field.go(mut f: Field, to: u64, keep: bool) {
+    f.caret = f.text.floor_char_boundary(std.num.min(to, f.text.len()))
+    if !keep { f.anchor = f.caret }
+}
+
+/// Backspace or Delete, by character or word; a selection goes as a whole.
+pub fn Field.erase(mut f: Field, back: bool, word: bool) {
+    if f.caret == f.anchor { f.step(back, word, true) }
+    f.insert("", f.text.len())
+}
+
+test "prefs round trip" {
+    let p = parse("theme = \"dark\"\n# x = 1\nupdates = \"off\"\nlast-update-check = 20000\n")
+    assert p.theme == .Dark
+    assert p.recents
+    assert !p.updates
+    let q = parse(show(p))
+    assert q.theme == .Dark && !q.updates && q.checked == 20000u64
+}
+
+test "recent items" {
+    let items: Vec<Recent> = []
+    remember(mut items, Recent { path: "C:\\a.txt", title: "a.txt", label: "TXT" }, 100u64)
+    remember(mut items, Recent { path: "zen", title: "Zen", app_id: "X1" }, 200u64)
+    remember(mut items, Recent { path: "C:\\a.txt", title: "a.txt", label: "TXT" }, 300u64)
+    assert items.len() == 2u64
+    assert items[0u64].path == "C:\\a.txt" && items[0u64].count == 2u64
+    let again = parse_recents(show_recents(items))
+    assert again.len() == 2u64 && again[1u64].app_id == "X1" && again[0u64].last == 300u64
+    assert boost(items, "C:\\a.txt", 300u64) > boost(items, "zen", 300u64)
+    assert boost(items, "nothing", 300u64) == 0i64
+}
+
+test "versions and releases" {
+    assert newer("v0.10.0", "0.9.9")
+    assert !newer("0.3.0", "v0.3.0")
+    assert !newer("v0.2.9", "0.3.0")
+    let r = parse_release("{\"tag_name\":\"v1.2.0\",\"x\":[1],\"assets\":[{\"name\":\"notes.txt\",\"size\":1,\"browser_download_url\":\"n\"},{\"name\":\"heart.exe\",\"id\":5,\"size\":77,\"digest\":\"sha256:ab\",\"browser_download_url\":\"https://github.com/x\"}]}")
+    match r {
+        .Some(x) => assert x.version == "v1.2.0" && x.size == 77u64 && x.sha256 == "ab" && x.url == "https://github.com/x",
+        .None => assert false,
+    }
+    assert parse_release("{}").is_none()
+}
+
+test "field editing" {
+    let f = Field {}
+    f.insert("hello world", 100u64)
+    f.step(true, true, false)
+    assert f.caret == 6u64
+    f.insert("big ", 100u64)
+    assert f.text == "hello big world"
+    f.step(true, true, true)
+    assert f.selected() == "big "
+    f.erase(true, false)
+    assert f.text == "hello world" && f.caret == 6u64
+    f.erase(false, false)
+    assert f.text == "hello orld"
+    f.go(0u64, false)
+    f.go(100u64, true)
+    assert f.selected() == "hello orld"
+    f.insert("\u{645}\u{62D}", 100u64)
+    assert f.text.len() == 4u64
+    f.step(true, false, false)
+    assert f.caret == 2u64
+    f.erase(true, false)
+    assert f.text == "\u{62D}" && f.caret == 0u64
+    f.insert("abcdef", 5u64)
+    assert f.text.len() <= 5u64
+}

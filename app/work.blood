@@ -1,0 +1,242 @@
+namespace heimdall_blood.work
+
+// Background threads: file searches on one, icons and previews on another,
+// the app list and updates on a third. Anything that may wait for a disk,
+// the service or the network runs here, so the panel never does.
+//
+// A job goes to a thread as a posted message carrying a heap block; the answer
+// comes back to the window the same way (Event.Work). Whoever unpacks a block
+// frees it.
+
+pub const JOB_SEARCH: u32 = 0x8501u32
+pub const JOB_ICON: u32 = 0x8502u32
+pub const JOB_PREVIEW: u32 = 0x8503u32
+pub const JOB_APPS: u32 = 0x8504u32
+pub const JOB_UPDATE_CHECK: u32 = 0x8505u32
+pub const JOB_UPDATE_GET: u32 = 0x8506u32
+
+// Answers, in the range the window hands on as Event.Work.
+pub const GOT_SEARCH: u32 = 0x8420u32
+pub const GOT_ICON: u32 = 0x8421u32
+pub const GOT_PICTURE: u32 = 0x8422u32
+pub const GOT_FACTS: u32 = 0x8423u32
+pub const GOT_APPS: u32 = 0x8424u32
+pub const GOT_RELEASE: u32 = 0x8425u32
+pub const GOT_UPDATE: u32 = 0x8426u32
+
+pub shareable extern service Threads {
+    @c_symbol("heart_worker") fn worker() -> std.ffi.CFn<fn(u64) -> u32>;
+    fn create(security: u64, stack: u64, entry: u64, param: u64, flags: u32, mut id: u32) -> u64 = "CreateThread";
+    fn close(h: u64) -> i32 = "CloseHandle";
+    fn sleep(ms: u32) = "Sleep";
+    fn post_thread(id: u32, m: u32, w: u64, l: u64) -> i32 = "PostThreadMessageW";
+    fn post(h: u64, m: u32, w: u64, l: u64) -> i32 = "PostMessageW";
+    fn next(@ptr mut msg: [u64], h: u64, low: u32, high: u32) -> i32 = "GetMessageW";
+    fn peek(@ptr mut msg: [u64], h: u64, low: u32, high: u32, remove: u32) -> i32 = "PeekMessageW";
+    fn heap() -> u64 = "GetProcessHeap";
+    fn alloc(heap: u64, flags: u32, n: u64) -> u64 = "HeapAlloc";
+    fn free(heap: u64, flags: u32, at: u64) -> i32 = "HeapFree";
+    fn put8(to: u64, @ptr from: [u8], n: u64) -> u64 = "memcpy";
+    fn get8(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy";
+    fn put64(to: u64, @ptr from: [u64], n: u64) -> u64 = "memcpy";
+    fn get64(@ptr mut to: [u64], from: u64, n: u64) -> u64 = "memcpy";
+}
+
+/// Copy bytes into a heap block for a message.
+pub fn pack(data: [u8]) -> u64 needs { Threads } {
+    let at = Threads.alloc(Threads.heap(), 0u32, data.len() + 8u64)
+    if at == 0u64 { return 0u64 }
+    let _ = Threads.put64(at, [data.len()], 8u64)
+    let _ = Threads.put8(at + 8u64, data, data.len())
+    at
+}
+
+/// Take a block's bytes and free it.
+pub fn unpack(at: u64) -> Vec<u8> needs { Threads } {
+    if at == 0u64 { return [] }
+    let n: [u64; 1] = [0u64]
+    let _ = Threads.get64(mut n, at, 8u64)
+    let out: Vec<u8> = Vec.filled(n[0], 0u8)
+    let _ = Threads.get8(mut out.view_of_mut(), at + 8u64, n[0])
+    let _ = Threads.free(Threads.heap(), 0u32, at)
+    out
+}
+
+pub fn unpack_text(at: u64) -> str needs { Threads } {
+    std.text.from_utf8(unpack(at)) catch { std.Malformed { .. } => "" }
+}
+
+/// The three threads' ids; each starts on its first job.
+pub struct Crew {
+    pub window: u64 = 0u64
+    files: u32 = 0u32
+    looks: u32 = 0u32
+    slow: u32 = 0u32
+}
+
+fn start(window: u64) -> u32 needs { Threads } {
+    let id: u32 = 0u32
+    let h = Threads.create(0u64, 0u64, Threads.worker().raw(), window, 0u32, mut id)
+    if h == 0u64 { return 0u32 }
+    let _ = Threads.close(h)
+    id
+}
+
+fn send(id: u32, job: u32, w: u64, data: [u8]) -> bool needs { Threads } {
+    let block = pack(data)
+    // A new thread has no queue until it first looks at it.
+    for _ in 0u64..200u64 {
+        if Threads.post_thread(id, job, w, block) != 0i32 { return true }
+        Threads.sleep(5u32)
+    }
+    let _ = unpack(block)
+    false
+}
+
+pub fn Crew.ask(mut c: Crew, job: u32, w: u64, data: str) needs { Threads } {
+    let id = if job == JOB_SEARCH {
+        if c.files == 0u32 { c.files = start(c.window) }
+        c.files
+    } else if job == JOB_ICON || job == JOB_PREVIEW {
+        if c.looks == 0u32 { c.looks = start(c.window) }
+        c.looks
+    } else {
+        if c.slow == 0u32 { c.slow = start(c.window) }
+        c.slow
+    }
+    if id != 0u32 { let _ = send(id, job, w, std.bytes.of_str(data).view_of()) }
+}
+
+@c_fn("heart_worker")
+fn on_worker(window: u64) -> u32 {
+    provide { std.Unsafe } { provide {
+        Threads,
+        heimdall_blood.win_apps.WinApps,
+        heimdall_blood.win_index.WinIndex,
+        heimdall_blood.win_sys.WinSys,
+    } {
+        // COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE
+        let _ = heimdall_blood.win_apps.start_com()
+        let msg: [u64; 6] = [0u64; 6]
+        // MSG: window, message u32, wParam, lParam.
+        while Threads.next(mut msg, 0u64, 0u32, 0u32) > 0i32 {
+            let job = (msg[1] & 0xffffffffu64).to_u32()
+            if job < JOB_SEARCH || job > JOB_UPDATE_GET { continue }
+            if job == JOB_SEARCH || job == JOB_PREVIEW {
+                // Only the newest search or preview matters.
+                let newer: [u64; 6] = [0u64; 6]
+                while Threads.peek(mut newer, 0u64, job, job, 1u32) != 0i32 {
+                    let _ = unpack(msg[3])
+                    msg = newer
+                }
+            }
+            work(window, job, msg[2], unpack_text(msg[3]))
+        }
+    } }
+    0u32
+}
+
+fn give(window: u64, what: u32, w: u64, data: [u8]) needs { Threads } {
+    let block = pack(data)
+    if Threads.post(window, what, w, block) == 0i32 { let _ = unpack(block) }
+}
+
+fn work(window: u64, job: u32, w: u64, data: str)
+    needs {
+        Threads,
+        heimdall_blood.win_apps.WinApps,
+        heimdall_blood.win_index.WinIndex,
+        heimdall_blood.win_sys.WinSys,
+    }
+{
+    if job == JOB_SEARCH {
+        // Empty answer = no service; one byte = there, but still busy (it is
+        // indexing a slow disk). Try a few times unless a newer search waits.
+        let reply: Vec<u8> = heimdall_blood.win_index.pipe_raw(data, 500u32) ?? []
+        let peeked: [u64; 6] = [0u64; 6]
+        for _ in 0u64..8u64 {
+            if reply.len() > 0u64 || !heimdall_blood.win_index.service_exists() { break }
+            if Threads.peek(mut peeked, 0u64, JOB_SEARCH, JOB_SEARCH, 0u32) != 0i32 { return }
+            Threads.sleep(150u32)
+            reply = heimdall_blood.win_index.pipe_raw(data, 500u32) ?? []
+        }
+        if reply.len() == 0u64 && heimdall_blood.win_index.service_exists() { reply.push(1u8) }
+        give(window, GOT_SEARCH, w, reply.view_of())
+    } else if job == JOB_ICON {
+        // "size\nitem\nfallback item"
+        let f = data.split("\n")
+        let size = if f.len() == 3u64 { to_size(f[0u64]) } else { 32i32 }
+        let px: Vec<u8> = if f.len() == 3u64 {
+            let own = heimdall_blood.win_apps.picture(f[1u64], size, true)
+            if own.len() > 0u64 || f[2u64].len() == 0u64 { own } else { heimdall_blood.win_apps.picture(f[2u64], size, true) }
+        } else { [] }
+        give(window, GOT_ICON, w, px.view_of())
+    } else if job == JOB_PREVIEW {
+        // "size\nitem\npath"
+        let f = data.split("\n")
+        if f.len() == 3u64 {
+            give(window, GOT_FACTS, w, std.bytes.of_str(heimdall_blood.win_index.facts(f[2u64])).view_of())
+            give(window, GOT_PICTURE, w, heimdall_blood.win_apps.picture(f[1u64], to_size(f[0u64]), false).view_of())
+        }
+    } else if job == JOB_APPS {
+        let out = std.bytes.Bytes.new()
+        for a in heimdall_blood.win_apps.list_apps() {
+            let kind = match a.kind { .Packaged => "p", .Desktop => "d", .Setting => "s", .Url => "u" }
+            out.push_str("$kind\t${a.name.replace("\t", " ")}\t${a.aumid_or_path}\t${a.shell_id}\n")
+        }
+        give(window, GOT_APPS, w, out.view_of())
+    } else if job == JOB_UPDATE_CHECK {
+        let json = heimdall_blood.win_sys.github_latest_release_json() ?? ""
+        give(window, GOT_RELEASE, w, std.bytes.of_str(json).view_of())
+    } else if job == JOB_UPDATE_GET {
+        // "url\nsize\nsha256\nexe path"
+        let f = data.split("\n")
+        let problem = if f.len() == 4u64 { fetch_update(f[0u64], f[1u64], f[2u64], f[3u64]) } else { "bad request" }
+        give(window, GOT_UPDATE, w, std.bytes.of_str(problem).view_of())
+    }
+}
+
+fn to_size(s: str) -> i32 {
+    let n = std.num.parse_u64(s) catch { std.Malformed { .. } => 32u64, std.Overflow { .. } => 32u64 }
+    std.num.clamp(n, 8u64, 1024u64).to_i32()
+}
+
+pub fn hex(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let digits: [u8] = b"0123456789abcdef"
+    for b in bytes {
+        out.push_byte(digits[(b >> 4u8).to_u64()])
+        out.push_byte(digits[(b & 15u8).to_u64()])
+    }
+    out.to_str() ?? ""
+}
+
+/// Download a release to `exe`.new and check it: from github.com over TLS,
+/// the published size and SHA-256, and the new program's own self-test on
+/// this PC. "" when it is ready to swap in, else what went wrong.
+fn fetch_update(url: str, size: str, sha256: str, exe: str) -> str
+    needs {
+        heimdall_blood.win_apps.WinApps,
+        heimdall_blood.win_index.WinIndex,
+        heimdall_blood.win_sys.WinSys,
+    }
+{
+    let start = "https://github.com"
+    if !url.starts_with("$start/6oody/heart/releases/download/") { return "unexpected download address" }
+    if sha256.len() != 64u64 { return "the release has no checksum" }
+    let body = heimdall_blood.win_sys.https_get("github.com", url[start.len()..url.len()].clone(), 67108864u64) ?? return "download failed"
+    if "${body.len()}" != size { return "the download is incomplete" }
+    if hex(std.crypto.sha256(body.view_of())) != sha256 { return "the checksum does not match" }
+    if body.len() < 2u64 || body[0u64] != 77u8 || body[1u64] != 90u8 { return "not a program" }
+    let fresh = "$exe.new.exe"
+    if !heimdall_blood.win_index.save_file(fresh, body.view_of()) { return "could not save the update" }
+    match heimdall_blood.win_apps.run_and_wait(fresh, "selftest", 60000u32) {
+        .Some(code) => if code == 0u32 { "" } else { "the new version failed its self-test here" },
+        .None => "the new version did not start here",
+    }
+}
+
+test "hex digits" {
+    assert hex([0u8, 171u8, 255u8]) == "00abff"
+    assert hex(std.crypto.sha256(std.bytes.of_str("abc").view_of())) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}

@@ -1,86 +1,84 @@
-# Heart — Handoff (29 Dec 2026)
+# Heart: handoff
 
-Heart is a Blood reimplementation + rename of Heimdall launcher
-(github.com/Kryzern/Heimdall, MIT). Owner wants: exact macOS Spotlight
-search look, exact original Heimdall liquid-glass technique, lighter/faster
-than original, Home hotkey forever, name Heart everywhere, anatomical-heart
-logo (Fluent Emoji MIT, NOT Apple artwork).
-
-## Current state (verified on owner's PC, 29 Dec 22:29 EET)
-- Installed: `H:\launcher-swap\heart\heart.exe`, single instance, session 1,
-  Home hotkey works, previous build backed up (`heart-prev-good.exe` on PC).
-- Spotlight UI: panel 680px, search row 64px / font 26, result row 56px,
-  icon 32px, title 17, description 13, corner radius 24, blue selection.
-- Open time: 63–78 ms warm (was 641 ms). Frame render ~0 ms GPU.
-- RAM: idle working set 4.25 MB after hide, ~41.7 MB open.
-  Private committed still ~61 MB idle (index + GPU resources) — NOT fixed.
-- Color fix: R/B channels were swapped in blur (blue backdrop rendered
-  orange). Fixed; regression test asserts blue stays blue / orange stays
-  orange. Screenshots: live-heart-blue.png, live-heart-orange.png,
-  spotlight-compare.png, live-heart-final.png.
-- GPU path was silently falling back to CPU (wrong adapter LUID); fixed.
-  Window type now matches original Heimdall. Caret blink fixed >=530 ms,
-  caret-only repaint. Saturation double-boost removed, chromatic
-  aberration 3.0 -> 1.1.
-- Tests: 28/28, selftest + glass-test pass on PC.
-- Rename: tray "Open Heart", tooltip, Settings, Quit, autostart value
-  `Heart` -> `H:\launcher-swap\heart\heart.exe --background`, scheduled
-  task `HeartLaunch`, logs/config/data dir Heart, update check 6oody/heart.
-
-## What's missing / known gaps
-UI vs Spotlight:
-- No section headers (Applications / Files / etc.).
-- Description line shows file path; Spotlight shows kind/location summary.
-- Font is Segoe UI, not SF Pro (Apple font not licensed for Windows
-  redistribution — use licensed metric-compatible alternative or user-local).
-- Panel still takes backdrop tint strongly; verify over varied backgrounds.
-- Side preview pane missing.
-
-Performance:
-- Private memory ~61 MB idle (index + GPU). Trim index, release GPU
-  resources on hide, measure vs original Heimdall (~26 MB WS, indexer 256 MB).
-- Cold open not measured separately; measure cold vs warm.
-
-Indexer:
-- Running indexer service still original service under old name in Windows
-  Services; internal pipe name kept for compatibility (renaming broke open,
-  reverted). Migrate service + pipe to Heart names safely.
-
-Features not yet ported:
-- History / frecency / pins / Recent section
-- Settings UI (full config), right-click menu, drag-out
-- Paste / text editing in search box, path browsing + Tab completion
-- Live Control Panel applets, Flow Launcher import
-- Self-update (update check URL set, updater not implemented)
-- Packaging / installer / signing
-
-Release:
-- GitHub repo 6oody/heart, release with heart.exe (this handoff).
-- darbashranek-ui/heart exists but account is flagged/hidden (404 public) —
-  do not use it.
-
-## Build / install / test
-Source: `app/*.blood` (main, launcher, search, index, query, sources,
-calc, win_apps, win_index, win_sys, win_window, proto, b64, package).
-Original reference: `~/workspace/heimdall-src` (Kryzern/Heimdall).
-Toolchain: Blood 0.0.25 in `~/workspace/heimdall-blood/toolchain/`,
-xwin libs in `~/workspace/heimdall-blood/build-win/xwin/`.
-PC CPU i5-3570, no AVX2: always `BLOOD_CPU=generic`.
-
-Build:
-```bash
-bash build-heart.sh   # outputs heart-new.exe
-```
-Install: copy exe to PC `H:\launcher-swap\heart\heart.exe` via SSH
-(`ssh -F /home/hatch/.ssh/config pc`), keep backup of previous exe,
-single instance, verify Home hotkey + tray name + screenshot over
-colorful background before claiming done. Never install on C: or D:
-(D: failing). Scripts: install-heart-pc.ps1, install-colorfix-pc.ps1,
-test-new-pc.ps1, check-one-pc.ps1, glass-spot-pc.ps1.
+Heart is a Spotlight-style launcher for Windows in Blood, begun as a port of Heimdall
+(github.com/Kryzern/Heimdall, MIT). The owner wants the exact macOS Spotlight look, the original
+liquid-glass technique, the lightest and fastest build, and **Home as the hotkey, always**.
 
 ## Rules
-- Home hotkey fixed forever. All file extensions searchable, scrollable.
-- Screenshot-verify whole surface; HTML/log alone is not proof.
-- No Apple proprietary artwork/fonts in repo or exe.
-- Logo: Fluent Emoji anatomical heart (MIT), see NOTICE-fluent-emoji.txt;
-  Noto Emoji alternative (Apache-2.0).
+
+- Home stays the hotkey. All file types stay searchable and the list scrolls.
+- No Apple artwork or fonts in the repo or exe. SF Pro is used only if the owner installed it.
+- Check UI changes on the real screen (tools below), not only from logs.
+- The PC has no AVX2: always build with `BLOOD_CPU=generic`. C: and H: are nearly full, so build caches
+  go to `I:\heart-build`. D: is failing: never use it.
+- The hook ignores simulated keys on purpose, so Home can only be tested by a person.
+
+## Layout
+
+| File | |
+|---|---|
+| `app/launcher.blood` | State, ranking, sections, keys, drawing, settings page, main loop |
+| `app/work.blood` | Background threads: file search; icons and previews; app list and updates |
+| `app/prefs.blood` | Settings, recent items, version compare, release parsing, text field (pure) |
+| `app/store.blood` | The file index: image format, search, overlay of changes |
+| `app/mft.blood` | Decodes raw NTFS file-table records (pure) |
+| `app/win_index.blood` | Index building, USN journal, search service, pipe, service installer |
+| `app/win_window.blood` | Window, GDI drawing, D3D11 glass, text and caret |
+| `app/win_apps.blood`, `win_sys.blood` | Shell items, icons, clipboard, processes; registry, HTTPS, files |
+| `app/sources.blood`, `query.blood`, `calc.blood`, `b64.blood` | Settings and web rows, filters, calculator |
+| `app/glass.hlsl` → `app/shader.blood` | Shader, compiled by `tools/compile_shader.py` |
+
+## Build and check (owner's PC)
+
+    bash build-pc.sh test            # unit tests
+    bash build-pc.sh [out.exe]       # default I:\heart-build\out\heart-new.exe
+
+- `tools/try.ps1 <exe> <query> <out> [index folder]`: opens the real panel three times, saves pictures,
+  prints timings. A `+` before the query opens the preview.
+- `tools/trial.ps1 <exe> <out> [index folder]`: runs the real event loop beside the installed Heart and
+  drives it with keys. Both open a panel over whatever is on screen.
+- `tools/index-bench.ps1 <exe> <folder> [-Import]`: index build and search times at full size.
+- `heart.exe selftest`, `glass-test*` (off-screen pictures), `pipe-test`, `pipe-bench`.
+
+Install: rename the running `H:\launcher-swap\heart\heart.exe` to a backup, copy the new one in, restart
+it with `schtasks /run /tn HeartLaunch`. After a change to the service, also run
+`heart.exe --install-service` as administrator.
+
+## Design notes
+
+- **Index.** Each distinct name is stored once and entries are grouped by name. A 32-bit letter mask
+  skips most names. The file is mapped, so its pages are file cache and not private memory. Changes from
+  the USN journal sit in an overlay; past 100 000 changes the file is rewritten while nobody searches.
+- **Indexing.** The file table is read raw in 1 MB blocks: H: (1.6 million files, hard disk) took about
+  25 s, against 15 minutes through FSCTL_ENUM_USN_DATA, which stays as the fallback. Timings are in
+  `C:\Program Files\Heart\indexer.log`. An existing USN journal is never resized.
+- **Service.** `HeartIndexer` runs `C:\Program Files\Heart\heart-indexer.exe --service` with its index in
+  `...\Heart\index` (SYSTEM and administrators only) and only the privileges it needs. Windows restarts it
+  after a crash. Every pipe call has
+  a timeout. The launcher accepts answers only from a session 0 server. This replaces the old setup, where
+  the service pointed at an exe any user could overwrite.
+- **Threads.** Workers get jobs as posted messages with a heap block and answer with `Event.Work`. Whoever
+  unpacks a block frees it. A newer search replaces a waiting one.
+- **Glass.** Text and icons are drawn on a flat average colour; the shader recovers their alpha and puts
+  them over the real glass. The selected row is drawn on flat accent and rounded in the shader.
+- **Memory.** Surfaces are freed on hide; the D3D device goes after 5 minutes hidden (about 190 ms to make
+  again).
+- **Updates.** `releases/latest` of 6oody/heart, asset `heart.exe`. GitHub's `digest` (SHA-256) must match
+  and the download must pass `selftest`; then the running exe is renamed and the new one started. A
+  release therefore needs a version above `prefs.VERSION` and an asset named exactly `heart.exe`.
+
+## State on the owner's PC (30 Dec 2026)
+
+- Heart 0.3.0 installed and running; `HeartIndexer` runs from Program Files. `HeimdallIndexer` is removed.
+- 4.33 million files on 5 drives; service 14.7 MB private when idle. Created, renamed and deleted files
+  were checked live on H: and I:.
+- 43 unit tests, the self-test and the off-screen glass tests pass.
+- Home: hook installed, and its message opens and closes the installed panel. A real key press has to be
+  tried by a person.
+- Self-update has not run end to end yet: it needs a release newer than 0.3.0.
+
+## Open
+
+- Right-click menu, pins, drag-out, path browsing, an installer and code signing.
+- `prefs.VERSION` and the version in `package.blood` are raised by hand for each release.
+- A self-update replaces the launcher only; the service exe is updated by running File Search setup again.
