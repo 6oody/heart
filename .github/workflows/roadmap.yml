@@ -11,7 +11,7 @@ jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - env: { GH_TOKEN: '${{ github.token }}' }
         run: |
           gh label create roadmap --color 0E8A16 --description "Planned, most important first" --force

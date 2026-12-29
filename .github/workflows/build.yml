@@ -19,7 +19,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Get the compiler
         shell: pwsh
         run: ./tools/ci-env.ps1
@@ -49,7 +49,7 @@ jobs:
         run: |
           Get-ChildItem dist -File | ForEach-Object { "$((Get-FileHash $_).Hash.ToLower())  $($_.Name)" } | Set-Content SHA256SUMS.txt
           Move-Item SHA256SUMS.txt dist/; Get-Content dist/SHA256SUMS.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with: { name: heart, path: dist/ }
   release:
     needs: build
@@ -60,8 +60,8 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
         with: { name: heart, path: dist }
       - name: The tag must be the version in the source
         run: |

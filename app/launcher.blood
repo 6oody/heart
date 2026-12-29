@@ -887,11 +887,15 @@ priv fn load_prefs(mut l: State) needs { heimdall_blood.win_sys.WinSys, std.sys.
 }
 
 priv fn save_prefs(l: State) needs { heimdall_blood.win_sys.WinSys, std.sys.Fs } {
+    // Trial runs never touch the owner's files.
+    if l.quiet { return }
     let dir = data_dir() ?? return
     let _ = heimdall_blood.win_sys.write_text_file("$dir\\config.toml", heimdall_blood.prefs.show(l.prefs))
 }
 
 priv fn save_recents(l: State) needs { heimdall_blood.win_sys.WinSys, std.sys.Fs } {
+    // Trial runs never touch the owner's files.
+    if l.quiet { return }
     let dir = data_dir() ?? return
     let _ = heimdall_blood.win_sys.write_text_file("$dir\\recent.txt", heimdall_blood.prefs.show_recents(l.recents))
 }
