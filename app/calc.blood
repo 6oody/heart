@@ -1,0 +1,292 @@
+namespace heimdall_blood.calc
+
+// Port of crates/heimdall-core/src/calc.rs (arithmetic core).
+// NOTE: trig/log/exp functions from the Rust original are not ported yet;
+// they need the Blood `math` package or FFI libm and are tracked in REPORT.md.
+
+pub struct Parser {
+    pub s: str
+    pub i: u64 = 0u64
+}
+
+priv fn is_digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+priv fn is_alpha(c: u8) -> bool { (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) }
+priv fn lower(c: u8) -> u8 { if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c } }
+
+priv fn normalize(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let i: u64 = 0u64
+    while i < input.len() {
+        let c = input.byte(i)
+        if c == 44u8 {
+            // thousands separator comma: drop, matching the original
+        } else if c == 195u8 && i + 1u64 < input.len() && input.byte(i + 1u64) == 151u8 {
+            out.push_byte(42u8)
+            i += 1u64
+        } else if c == 195u8 && i + 1u64 < input.len() && input.byte(i + 1u64) == 183u8 {
+            out.push_byte(47u8)
+            i += 1u64
+        } else if c == 226u8 && i + 2u64 < input.len() && input.byte(i + 1u64) == 136u8 && input.byte(i + 2u64) == 146u8 {
+            out.push_byte(45u8)
+            i += 2u64
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn looks_like_math(s: str) -> bool {
+    let has_digit = false
+    let has_op = false
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if is_digit(c) { has_digit = true }
+        if c == 43u8 || c == 45u8 || c == 42u8 || c == 47u8 || c == 37u8 || c == 94u8 || c == 40u8 {
+            if i > 0u64 || (c != 43u8 && c != 45u8) { has_op = true }
+        }
+        i += 1u64
+    }
+    let has_fn = s.contains("sqrt") || s.contains("sin") || s.contains("cos") || s.contains("tan") || s.contains("ln") || s.contains("log") || s.contains("abs") || s.contains("exp") || s.contains("pi") || s.contains("floor") || s.contains("ceil") || s.contains("round")
+    (has_digit && (has_op || has_fn)) || (has_fn && s.contains("("))
+}
+
+pub fn eval(input: str) -> Option<f64> {
+    let trimmed = input.trim()
+    let body: view str = if trimmed.starts_with("=") { trimmed[1u64..trimmed.len()] } else { trimmed }
+    let src = normalize(body)
+    if !looks_like_math(src) { return .None }
+    let p = Parser { s: src }
+    let v = p.expr()
+    match v {
+        .Some(x) => {
+            p.ws()
+            if p.i == p.s.len() && x == x && x < 1.0e308 && x > -1.0e308 { .Some(x) } else { .None }
+        },
+        .None => .None,
+    }
+}
+
+pub fn format(v: f64) -> str {
+    if v == trunc(v) && v < 1.0e15 && v > -1.0e15 {
+        let n = v.to_i64()
+        return "$n"
+    }
+    let s = "$v"
+    s
+}
+
+priv fn trunc(v: f64) -> f64 {
+    let n = v.to_i64()
+    n.to_f64()
+}
+
+priv fn sqrt(v: f64) -> f64 {
+    if v < 0.0 { return 0.0 / 0.0 }
+    if v == 0.0 { return 0.0 }
+    let x = if v > 1.0 { v } else { 1.0 }
+    let n: u64 = 0u64
+    while n < 80u64 {
+        x = (x + v / x) / 2.0
+        n += 1u64
+    }
+    x
+}
+
+pub fn Parser.ws(mut p: Parser) {
+    while p.i < p.s.len() {
+        let c = p.s.byte(p.i)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { p.i += 1u64 } else { return }
+    }
+}
+
+priv fn Parser.peek(mut p: Parser) -> Option<u8> {
+    p.ws()
+    if p.i < p.s.len() { .Some(p.s.byte(p.i)) } else { .None }
+}
+
+priv fn Parser.eat(mut p: Parser, c: u8) -> bool {
+    match p.peek() {
+        .Some(x) => if x == c { p.i += 1u64; true } else { false },
+        .None => false,
+    }
+}
+
+pub fn Parser.expr(mut p: Parser) -> Option<f64> {
+    let first = p.term()
+    let v: f64 = match first { .Some(x) => x, .None => return .None }
+    while true {
+        if p.eat(43u8) {
+            match p.term() { .Some(x) => v += x, .None => return .None }
+        } else if p.eat(45u8) {
+            match p.term() { .Some(x) => v -= x, .None => return .None }
+        } else {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+priv fn Parser.term(mut p: Parser) -> Option<f64> {
+    let first = p.unary()
+    let v: f64 = match first { .Some(x) => x, .None => return .None }
+    while true {
+        if p.eat(42u8) {
+            match p.unary() { .Some(x) => v *= x, .None => return .None }
+        } else if p.eat(47u8) {
+            match p.unary() { .Some(x) => v /= x, .None => return .None }
+        } else if p.eat(37u8) {
+            match p.unary() {
+                .Some(x) => {
+                    if x == 0.0 { return .None }
+                    v = v - trunc(v / x) * x
+                },
+                .None => return .None,
+            }
+        } else {
+            let next = p.peek()
+            let implicit = match next {
+                .Some(c) => c == 40u8 || is_alpha(c) || is_digit(c) || c == 46u8,
+                .None => false,
+            }
+            if implicit {
+                match p.unary() { .Some(x) => v *= x, .None => return .None }
+            } else {
+                return .Some(v)
+            }
+        }
+    }
+    .None
+}
+
+priv fn Parser.unary(mut p: Parser) -> Option<f64> {
+    if p.eat(45u8) {
+        match p.unary() { .Some(x) => return .Some(-x), .None => return .None }
+    }
+    if p.eat(43u8) {
+        return p.unary()
+    }
+    p.power()
+}
+
+priv fn powf(base: f64, exp: f64) -> f64 {
+    if exp == trunc(exp) && exp < 1000.0 && exp > -1000.0 {
+        let n = exp.to_i64()
+        let result = 1.0
+        let k: i64 = 0i64
+        let count = if n < 0i64 { -n } else { n }
+        while k < count {
+            result *= base
+            k += 1i64
+        }
+        if n < 0i64 { return 1.0 / result }
+        return result
+    }
+    // Non-integer exponents need libm pow (math package / FFI); tracked in REPORT.md.
+    0.0 / 0.0
+}
+
+priv fn Parser.power(mut p: Parser) -> Option<f64> {
+    let base = p.atom()
+    let b: f64 = match base { .Some(x) => x, .None => return .None }
+    if p.eat(94u8) {
+        match p.unary() { .Some(e) => return .Some(powf(b, e)), .None => return .None }
+    }
+    .Some(b)
+}
+
+priv fn Parser.atom(mut p: Parser) -> Option<f64> {
+    let next = p.peek()
+    let c: u8 = match next { .Some(x) => x, .None => return .None }
+    if c == 40u8 {
+        p.i += 1u64
+        let v = p.expr()
+        let _ = p.eat(41u8)
+        return v
+    }
+    if is_digit(c) || c == 46u8 {
+        return p.number()
+    }
+    if is_alpha(c) {
+        let start = p.i
+        while p.i < p.s.len() && (is_alpha(p.s.byte(p.i)) || is_digit(p.s.byte(p.i))) {
+            p.i += 1u64
+        }
+        let word = std.bytes.Bytes.with_capacity(p.i - start)
+        let k = start
+        while k < p.i {
+            word.push_byte(lower(p.s.byte(k)))
+            k += 1u64
+        }
+        let w = word.to_str() ?? ""
+        if w == "pi" { return .Some(3.141592653589793) }
+        if w == "e" { return .Some(2.718281828459045) }
+        if w == "tau" { return .Some(6.283185307179586) }
+        let arg = p.power()
+        let a: f64 = match arg { .Some(x) => x, .None => return .None }
+        if w == "sqrt" { return .Some(sqrt(a)) }
+        if w == "abs" { return .Some(if a < 0.0 { -a } else { a }) }
+        if w == "floor" {
+            let t = trunc(a)
+            return .Some(if a < 0.0 && a != t { t - 1.0 } else { t })
+        }
+        if w == "ceil" {
+            let t = trunc(a)
+            return .Some(if a > 0.0 && a != t { t + 1.0 } else { t })
+        }
+        if w == "round" {
+            let t = trunc(a + 0.5)
+            return .Some(if a < 0.0 { trunc(a - 0.5) } else { t })
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn Parser.number(mut p: Parser) -> Option<f64> {
+    if p.i + 1u64 < p.s.len() && p.s.byte(p.i) == 48u8 && p.s.byte(p.i + 1u64) == 120u8 {
+        p.i += 2u64
+        let value: u64 = 0u64
+        let any = false
+        while p.i < p.s.len() {
+            let c = p.s.byte(p.i)
+            let d: u64 = if is_digit(c) { (c - 48u8).to_u64() } else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_u64() } else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_u64() } else { return if any { .Some(value.to_f64()) } else { .None } }
+            value = value * 16u64 + d
+            any = true
+            p.i += 1u64
+        }
+        return if any { .Some(value.to_f64()) } else { .None }
+    }
+    let start = p.i
+    while p.i < p.s.len() && (is_digit(p.s.byte(p.i)) || p.s.byte(p.i) == 46u8) {
+        p.i += 1u64
+    }
+    if p.i < p.s.len() && p.s.byte(p.i) == 101u8 {
+        let save = p.i
+        p.i += 1u64
+        if p.i < p.s.len() && (p.s.byte(p.i) == 43u8 || p.s.byte(p.i) == 45u8) { p.i += 1u64 }
+        if p.i < p.s.len() && is_digit(p.s.byte(p.i)) {
+            while p.i < p.s.len() && is_digit(p.s.byte(p.i)) { p.i += 1u64 }
+        } else {
+            p.i = save
+        }
+    }
+    let text = p.s[start..p.i]
+    try { .Some(std.num.parse_f64(text)?) } catch { std.Malformed { .. } => .None }
+}
+
+test "calculator arithmetic" {
+    assert eval("2^10 * 3") == .Some(3072.0)
+    assert eval("(1+2)(3+4)") == .Some(21.0)
+    assert eval("-2^2") == .Some(-4.0)
+    assert eval("10 % 4") == .Some(2.0)
+    assert eval("1,000 * 2") == .Some(2000.0)
+    assert eval("0xff + 1") == .Some(256.0)
+    assert eval("sqrt(16)") == .Some(4.0)
+    assert eval("chrome") == .None
+    assert eval("42") == .None
+    assert eval("1/0") == .None
+    assert format(3072.0) == "3072"
+}

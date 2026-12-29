@@ -1,0 +1,574 @@
+namespace heimdall_blood.win_sys
+
+// Windows system layer: registry (autostart + theme/accent), power and
+// session actions, Recycle Bin, environment, ShellExecuteW open, config /
+// history / notes file IO (std.sys.Fs), config mtime for hot-reload
+// polling, and the GitHub update check over WinHTTP. Port of the
+// platform.rs / actions.rs / update.rs calls in docs/original-inventory.md.
+//
+// FFI — package.blood must declare (owned by the packaging step, not here):
+//   ffi: Ffi {
+//       symbols: [
+//           "RegOpenKeyExW", "RegCreateKeyExW", "RegQueryValueExW",
+//           "RegSetValueExW", "RegDeleteValueW", "RegCloseKey",
+//           "LockWorkStation", "SetSuspendState", "GetPwrCapabilities",
+//           "ExitWindowsEx", "InitiateSystemShutdownW",
+//           "AbortSystemShutdownW", "SHEmptyRecycleBinW",
+//           "GetEnvironmentVariableW", "ShellExecuteW", "GetLastError",
+//           "GetCurrentProcess", "OpenProcessToken",
+//           "LookupPrivilegeValueW", "AdjustTokenPrivileges",
+//           "CloseHandle", "GetFileAttributesExW",
+//           "WinHttpOpen", "WinHttpSetTimeouts", "WinHttpConnect",
+//           "WinHttpOpenRequest", "WinHttpSendRequest",
+//           "WinHttpReceiveResponse", "WinHttpQueryHeaders",
+//           "WinHttpReadData", "WinHttpCloseHandle",
+//       ]
+//       windows: Link { libs: ["advapi32", "user32", "powrprof",
+//                              "shell32", "kernel32", "winhttp"] }
+//   }
+// Symbol -> library: Reg*/OpenProcessToken/LookupPrivilegeValueW/
+// AdjustTokenPrivileges = advapi32; LockWorkStation/ExitWindowsEx =
+// user32; SetSuspendState/GetPwrCapabilities = powrprof;
+// SHEmptyRecycleBinW/ShellExecuteW = shell32; GetEnvironmentVariableW/
+// GetLastError/GetCurrentProcess/CloseHandle/GetFileAttributesExW/
+// InitiateSystemShutdownW/AbortSystemShutdownW = kernel32 (shutdown
+// calls are advapi32 on some SDKs — link both, already listed);
+// WinHttp* = winhttp.
+//
+// All wide strings crossing the boundary are NUL-terminated UTF-16 built
+// by utf16z(); handles are plain u64. Wrappers return bool/Option and
+// never trap on a failed Win32 call.
+
+pub shareable extern service WinSys {
+    // Registry (advapi32). LSTATUS: 0 = ERROR_SUCCESS.
+    fn reg_open_key_ex_w(root: u64, @ptr subkey: [u16], options: u32, sam: u32, @ptr mut out_key: [u64]) -> i32 = "RegOpenKeyExW"
+    fn reg_create_key_ex_w(root: u64, @ptr subkey: [u16], reserved: u32, @ptr class: Option<[u16]>, options: u32, sam: u32, security: u64, @ptr mut out_key: [u64], @ptr mut disposition: [u32]) -> i32 = "RegCreateKeyExW"
+    fn reg_query_value_ex_w(key: u64, @ptr name: [u16], reserved: u64, @ptr mut out_type: [u32], @ptr mut data: [u8], @ptr mut size: [u32]) -> i32 = "RegQueryValueExW"
+    fn reg_set_value_ex_w(key: u64, @ptr name: [u16], reserved: u32, kind: u32, @ptr data: [u8], size: u32) -> i32 = "RegSetValueExW"
+    fn reg_delete_value_w(key: u64, @ptr name: [u16]) -> i32 = "RegDeleteValueW"
+    fn reg_close_key(key: u64) -> i32 = "RegCloseKey"
+    // Power / session.
+    fn lock_work_station() -> i32 = "LockWorkStation"
+    fn set_suspend_state(hibernate: u8, force: u8, wake_events_disabled: u8) -> i32 = "SetSuspendState"
+    fn get_pwr_capabilities(@ptr mut caps: [u8]) -> i32 = "GetPwrCapabilities"
+    fn exit_windows_ex(flags: u32, reason: u32) -> i32 = "ExitWindowsEx"
+    fn initiate_system_shutdown_w(@ptr machine: Option<[u16]>, @ptr message: Option<[u16]>, timeout_secs: u32, force_close: i32, restart: i32) -> i32 = "InitiateSystemShutdownW"
+    fn abort_system_shutdown_w(@ptr machine: Option<[u16]>) -> i32 = "AbortSystemShutdownW"
+    // Shell / environment / misc kernel32.
+    fn sh_empty_recycle_bin_w(hwnd: u64, @ptr root_path: Option<[u16]>, flags: u32) -> i32 = "SHEmptyRecycleBinW"
+    fn get_environment_variable_w(@ptr name: [u16], @ptr mut buffer: [u16], size: u32) -> u32 = "GetEnvironmentVariableW"
+    fn shell_execute_w(hwnd: u64, @ptr verb: Option<[u16]>, @ptr file: [u16], @ptr params: Option<[u16]>, @ptr directory: Option<[u16]>, show: i32) -> u64 = "ShellExecuteW"
+    fn get_last_error() -> u32 = "GetLastError"
+    fn get_module_file_name_w(module: u64, @ptr mut buffer: [u16], size: u32) -> u32 = "GetModuleFileNameW"
+    fn get_current_process() -> u64 = "GetCurrentProcess"
+    fn close_handle(handle: u64) -> i32 = "CloseHandle"
+    fn get_file_attributes_ex_w(@ptr path: [u16], info_level: u32, @ptr mut data: [u8]) -> i32 = "GetFileAttributesExW"
+    // Shutdown privilege (advapi32).
+    fn open_process_token(process: u64, access: u32, @ptr mut out_token: [u64]) -> i32 = "OpenProcessToken"
+    fn lookup_privilege_value_w(@ptr system: Option<[u16]>, @ptr name: [u16], @ptr mut luid: [u8]) -> i32 = "LookupPrivilegeValueW"
+    fn adjust_token_privileges(token: u64, disable_all: i32, @ptr privileges: [u8], buffer_len: u32, previous: u64, return_len: u64) -> i32 = "AdjustTokenPrivileges"
+    // Update check (winhttp).
+    fn win_http_open(@ptr agent: [u16], access_type: u32, @ptr proxy: Option<[u16]>, @ptr proxy_bypass: Option<[u16]>, flags: u32) -> u64 = "WinHttpOpen"
+    fn win_http_set_timeouts(session: u64, resolve_ms: i32, connect_ms: i32, send_ms: i32, receive_ms: i32) -> i32 = "WinHttpSetTimeouts"
+    fn win_http_connect(session: u64, @ptr server: [u16], port: u16, reserved: u32) -> u64 = "WinHttpConnect"
+    fn win_http_open_request(connect: u64, @ptr verb: [u16], @ptr path: [u16], @ptr version: Option<[u16]>, @ptr referrer: Option<[u16]>, accept_types: u64, flags: u32) -> u64 = "WinHttpOpenRequest"
+    fn win_http_send_request(request: u64, @ptr headers: Option<[u16]>, headers_len: u32, optional: u64, optional_len: u32, total_len: u32, context: u64) -> i32 = "WinHttpSendRequest"
+    fn win_http_receive_response(request: u64, reserved: u64) -> i32 = "WinHttpReceiveResponse"
+    fn win_http_query_headers(request: u64, info_level: u32, @ptr name: Option<[u16]>, @ptr mut buffer: [u8], @ptr mut buffer_len: [u32], @ptr mut index: [u32]) -> i32 = "WinHttpQueryHeaders"
+    fn win_http_read_data(request: u64, @ptr mut buffer: [u8], bytes_to_read: u32, @ptr mut bytes_read: [u32]) -> i32 = "WinHttpReadData"
+    fn win_http_close_handle(handle: u64) -> i32 = "WinHttpCloseHandle"
+}
+
+pub const HKCU: u64 = 2147483649u64
+pub const HKLM: u64 = 2147483650u64
+pub const KEY_READ: u32 = 131097u32
+pub const KEY_WRITE: u32 = 131078u32
+pub const REG_SZ: u32 = 1u32
+pub const REG_EXPAND_SZ: u32 = 2u32
+pub const REG_DWORD: u32 = 4u32
+pub const ERROR_SUCCESS: i32 = 0i32
+pub const ERROR_MORE_DATA: i32 = 234i32
+
+pub const RUN_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+pub const PERSONALIZE_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+pub const DWM_KEY: str = "Software\\Microsoft\\Windows\\DWM"
+pub const AUTOSTART_VALUE: str = "Heart"
+
+// ---- UTF-16 helpers (pure) ----
+
+pub fn utf16z(s: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity<u16>(s.len() + 1u64)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b0 = s.byte(i).to_u32()
+        let cp: u32 = 0u32
+        let width: u64 = 1u64
+        if b0 < 128u32 {
+            cp = b0
+        } else if b0 >= 240u32 && i + 3u64 < s.len() {
+            cp = ((b0 & 7u32) << 18u32) | ((s.byte(i + 1u64).to_u32() & 63u32) << 12u32)
+                | ((s.byte(i + 2u64).to_u32() & 63u32) << 6u32) | (s.byte(i + 3u64).to_u32() & 63u32)
+            width = 4u64
+        } else if b0 >= 224u32 && i + 2u64 < s.len() {
+            cp = ((b0 & 15u32) << 12u32) | ((s.byte(i + 1u64).to_u32() & 63u32) << 6u32)
+                | (s.byte(i + 2u64).to_u32() & 63u32)
+            width = 3u64
+        } else if b0 >= 192u32 && i + 1u64 < s.len() {
+            cp = ((b0 & 31u32) << 6u32) | (s.byte(i + 1u64).to_u32() & 63u32)
+            width = 2u64
+        } else {
+            cp = 65533u32
+        }
+        if cp >= 65536u32 {
+            let v = cp - 65536u32
+            out.push((55296u32 + (v >> 10u32)).to_u16())
+            out.push((56320u32 + (v & 1023u32)).to_u16())
+        } else {
+            out.push(cp.to_u16())
+        }
+        i += width
+    }
+    out.push(0u16)
+    out
+}
+
+priv fn push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 128u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 2048u32 {
+        out.push_byte((192u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((128u32 | (cp & 63u32)).to_u8())
+    } else if cp < 65536u32 {
+        out.push_byte((224u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((128u32 | ((cp >> 6u32) & 63u32)).to_u8())
+        out.push_byte((128u32 | (cp & 63u32)).to_u8())
+    } else {
+        out.push_byte((240u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((128u32 | ((cp >> 12u32) & 63u32)).to_u8())
+        out.push_byte((128u32 | ((cp >> 6u32) & 63u32)).to_u8())
+        out.push_byte((128u32 | (cp & 63u32)).to_u8())
+    }
+}
+
+// Decode UTF-16 units (stops at NUL) to a Blood string.
+pub fn utf16_to_str(units: [u16]) -> str {
+    let out = std.bytes.Bytes.with_capacity(units.len())
+    let i: u64 = 0u64
+    while i < units.len() {
+        let u = units[i].to_u32()
+        if u == 0u32 { break }
+        if u >= 55296u32 && u <= 56319u32 && i + 1u64 < units.len() {
+            let lo = units[i + 1u64].to_u32()
+            if lo >= 56320u32 && lo <= 57343u32 {
+                push_utf8(mut out, 65536u32 + ((u - 55296u32) << 10u32) + (lo - 56320u32))
+                i += 2u64
+                continue
+            }
+        }
+        push_utf8(mut out, if u >= 55296u32 && u <= 57343u32 { 65533u32 } else { u })
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+// ---- Registry ----
+
+priv fn open_key(root: u64, subkey: str, sam: u32, create: bool) -> Option<u64> needs { WinSys } {
+    let wide = utf16z(subkey)
+    let out: Vec<u64> = [0u64]
+    let disposition: Vec<u32> = [0u32]
+    let status = if create {
+        WinSys.reg_create_key_ex_w(root, wide, 0u32, .None, 0u32, sam, 0u64, mut out, mut disposition)
+    } else {
+        WinSys.reg_open_key_ex_w(root, wide, 0u32, sam, mut out)
+    }
+    if status == ERROR_SUCCESS && out[0u64] != 0u64 { .Some(out[0u64]) } else { .None }
+}
+
+pub fn reg_read_string(root: u64, subkey: str, name: str) -> Option<str> needs { WinSys } {
+    let key = match open_key(root, subkey, KEY_READ, false) {
+        .Some(k) => k,
+        .None => return .None,
+    }
+    let wide_name = utf16z(name)
+    let size: Vec<u32> = [0u32]
+    let kind: Vec<u32> = [0u32]
+    let scratch: Vec<u8> = [0u8]
+    let probe = WinSys.reg_query_value_ex_w(key, wide_name, 0u64, mut kind, mut scratch, mut size)
+    if (probe != ERROR_SUCCESS && probe != ERROR_MORE_DATA) || size[0u64] == 0u32 {
+        let _ = WinSys.reg_close_key(key)
+        return .None
+    }
+    let data: Vec<u8> = Vec.filled<u8>(size[0u64].to_u64(), 0u8)
+    let status = WinSys.reg_query_value_ex_w(key, wide_name, 0u64, mut kind, mut data, mut size)
+    let _ = WinSys.reg_close_key(key)
+    if status != ERROR_SUCCESS || (kind[0u64] != REG_SZ && kind[0u64] != REG_EXPAND_SZ) {
+        return .None
+    }
+    let units: Vec<u16> = []
+    let i: u64 = 0u64
+    while i + 1u64 < size[0u64].to_u64() && i + 1u64 < data.len() {
+        units.push(data[i].to_u16() | (data[i + 1u64].to_u16() << 8u16))
+        i += 2u64
+    }
+    .Some(utf16_to_str(units))
+}
+
+pub fn reg_read_dword(root: u64, subkey: str, name: str) -> Option<u32> needs { WinSys } {
+    let key = match open_key(root, subkey, KEY_READ, false) {
+        .Some(k) => k,
+        .None => return .None,
+    }
+    let wide_name = utf16z(name)
+    let size: Vec<u32> = [4u32]
+    let kind: Vec<u32> = [0u32]
+    let data: Vec<u8> = Vec.filled<u8>(4u64, 0u8)
+    let status = WinSys.reg_query_value_ex_w(key, wide_name, 0u64, mut kind, mut data, mut size)
+    let _ = WinSys.reg_close_key(key)
+    if status != ERROR_SUCCESS || kind[0u64] != REG_DWORD || size[0u64] < 4u32 {
+        return .None
+    }
+    .Some(data[0u64].to_u32() | (data[1u64].to_u32() << 8u32)
+        | (data[2u64].to_u32() << 16u32) | (data[3u64].to_u32() << 24u32))
+}
+
+pub fn reg_write_string(root: u64, subkey: str, name: str, value: str) -> bool needs { WinSys } {
+    let key = match open_key(root, subkey, KEY_WRITE, true) {
+        .Some(k) => k,
+        .None => return false,
+    }
+    let wide_name = utf16z(name)
+    let wide_value = utf16z(value)
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(wide_value.len() * 2u64)
+    let i: u64 = 0u64
+    while i < wide_value.len() {
+        bytes.push((wide_value[i] & 255u16).to_u8())
+        bytes.push((wide_value[i] >> 8u16).to_u8())
+        i += 1u64
+    }
+    let status = WinSys.reg_set_value_ex_w(key, wide_name, 0u32, REG_SZ, bytes, bytes.len().to_u32())
+    let _ = WinSys.reg_close_key(key)
+    status == ERROR_SUCCESS
+}
+
+pub fn reg_delete_value(root: u64, subkey: str, name: str) -> bool needs { WinSys } {
+    let key = match open_key(root, subkey, KEY_WRITE, false) {
+        .Some(k) => k,
+        .None => return false,
+    }
+    let status = WinSys.reg_delete_value_w(key, utf16z(name))
+    let _ = WinSys.reg_close_key(key)
+    status == ERROR_SUCCESS
+}
+
+pub fn reg_key_exists(root: u64, subkey: str) -> bool needs { WinSys } {
+    match open_key(root, subkey, KEY_READ, false) {
+        .Some(key) => {
+            let _ = WinSys.reg_close_key(key)
+            true
+        },
+        .None => false,
+    }
+}
+
+// ---- Autostart (HKCU Run), theme, accent ----
+
+pub fn autostart_enabled() -> bool needs { WinSys } {
+    match reg_read_string(HKCU, RUN_KEY, AUTOSTART_VALUE) {
+        .Some(command) => command.trim().len() > 0u64,
+        .None => false,
+    }
+}
+
+// Original writes `"<exe>" --background` so logon start stays hidden.
+pub fn set_autostart(enabled: bool, exe_path: str) -> bool needs { WinSys } {
+    if enabled {
+        reg_write_string(HKCU, RUN_KEY, AUTOSTART_VALUE, "\"$exe_path\" --background")
+    } else {
+        reg_delete_value(HKCU, RUN_KEY, AUTOSTART_VALUE)
+    }
+}
+
+// AppsUseLightTheme: 1 = light apps, 0 = dark. Missing value = light.
+pub fn apps_use_light_theme() -> bool needs { WinSys } {
+    match reg_read_dword(HKCU, PERSONALIZE_KEY, "AppsUseLightTheme") {
+        .Some(v) => v != 0u32,
+        .None => true,
+    }
+}
+
+pub fn system_uses_light_theme() -> bool needs { WinSys } {
+    match reg_read_dword(HKCU, PERSONALIZE_KEY, "SystemUsesLightTheme") {
+        .Some(v) => v != 0u32,
+        .None => apps_use_light_theme(),
+    }
+}
+
+// EnableTransparency under Personalize; missing value = on (Windows default).
+pub fn transparency_enabled() -> bool needs { WinSys } {
+    match reg_read_dword(HKCU, PERSONALIZE_KEY, "EnableTransparency") {
+        .Some(v) => v != 0u32,
+        .None => true,
+    }
+}
+
+// DWM AccentColor is stored ABGR; returned here as 0xAARRGGBB.
+pub fn accent_color() -> Option<u32> needs { WinSys } {
+    match reg_read_dword(HKCU, DWM_KEY, "AccentColor") {
+        .Some(abgr) => .Some((abgr & 4278190080u32)
+            | ((abgr & 255u32) << 16u32)
+            | (abgr & 65280u32)
+            | ((abgr >> 16u32) & 255u32)),
+        .None => .None,
+    }
+}
+
+// ---- Power / session actions ----
+
+pub fn lock() -> bool needs { WinSys } {
+    WinSys.lock_work_station() != 0i32
+}
+
+pub fn sleep() -> bool needs { WinSys } {
+    WinSys.set_suspend_state(0u8, 0u8, 0u8) != 0i32
+}
+
+// SYSTEM_POWER_CAPABILITIES.HiberFilePresent sits at byte offset 8.
+pub fn hibernate_supported() -> bool needs { WinSys } {
+    let caps: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+    if WinSys.get_pwr_capabilities(mut caps) == 0i32 { return false }
+    caps[8u64] != 0u8
+}
+
+pub fn hibernate() -> bool needs { WinSys } {
+    WinSys.set_suspend_state(1u8, 0u8, 0u8) != 0i32
+}
+
+// SE_SHUTDOWN_NAME privilege, required before ExitWindowsEx /
+// InitiateSystemShutdownW from a normal user token.
+pub fn enable_shutdown_privilege() -> bool needs { WinSys } {
+    let token: Vec<u64> = [0u64]
+    // TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY
+    if WinSys.open_process_token(WinSys.get_current_process(), 40u32, mut token) == 0i32 {
+        return false
+    }
+    let luid: Vec<u8> = Vec.filled<u8>(8u64, 0u8)
+    let ok = WinSys.lookup_privilege_value_w(.None, utf16z("SeShutdownPrivilege"), mut luid) != 0i32
+    let done = if ok {
+        // TOKEN_PRIVILEGES { DWORD count=1; LUID_AND_ATTRIBUTES { LUID, attrs=SE_PRIVILEGE_ENABLED } }
+        let privs: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
+        privs[0u64] = 1u8
+        let i: u64 = 0u64
+        while i < 8u64 {
+            privs[4u64 + i] = luid[i]
+            i += 1u64
+        }
+        privs[12u64] = 2u8
+        WinSys.adjust_token_privileges(token[0u64], 0i32, privs, 16u32, 0u64, 0u64) != 0i32
+            && WinSys.get_last_error() == 0u32
+    } else {
+        false
+    }
+    let _ = WinSys.close_handle(token[0u64])
+    done
+}
+
+// EWX_LOGOFF | EWX_FORCEIFHUNG; no privilege needed to log oneself off.
+pub fn sign_out() -> bool needs { WinSys } {
+    WinSys.exit_windows_ex(16u32, 0u32) != 0i32
+}
+
+// Matches the original's shutdown.exe /r|/s /t 0 (timeout 0 implies /f,
+// hence force_close). Falls back to ExitWindowsEx if the call is refused.
+pub fn restart() -> bool needs { WinSys } {
+    let _ = enable_shutdown_privilege()
+    if WinSys.initiate_system_shutdown_w(.None, .None, 0u32, 1i32, 1i32) != 0i32 {
+        return true
+    }
+    WinSys.exit_windows_ex(22u32, 0u32) != 0i32 // EWX_REBOOT | EWX_FORCEIFHUNG | EWX_FORCE
+}
+
+pub fn shutdown() -> bool needs { WinSys } {
+    let _ = enable_shutdown_privilege()
+    if WinSys.initiate_system_shutdown_w(.None, .None, 0u32, 1i32, 0i32) != 0i32 {
+        return true
+    }
+    WinSys.exit_windows_ex(24u32, 0u32) != 0i32 // EWX_POWEROFF | EWX_FORCEIFHUNG | EWX_FORCE
+}
+
+pub fn abort_shutdown() -> bool needs { WinSys } {
+    let _ = enable_shutdown_privilege()
+    WinSys.abort_system_shutdown_w(.None) != 0i32
+}
+
+// SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND, as original.
+pub fn empty_recycle_bin() -> bool needs { WinSys } {
+    WinSys.sh_empty_recycle_bin_w(0u64, .None, 7u32) == 0i32
+}
+
+// ---- Environment, open URL/path ----
+
+pub fn env_var(name: str) -> Option<str> needs { WinSys } {
+    let wide_name = utf16z(name)
+    let scratch: Vec<u16> = [0u16]
+    let needed = WinSys.get_environment_variable_w(wide_name, mut scratch, 0u32)
+    if needed == 0u32 { return .None }
+    let buffer: Vec<u16> = Vec.filled<u16>(needed.to_u64(), 0u16)
+    let written = WinSys.get_environment_variable_w(wide_name, mut buffer, needed)
+    if written == 0u32 || written >= needed { return .None }
+    .Some(utf16_to_str(buffer))
+}
+
+/// Full path of the running executable (for config beside the exe).
+pub fn exe_path() -> Option<str> needs { WinSys } {
+    let buffer: Vec<u16> = Vec.filled<u16>(1024u64, 0u16)
+    let written = WinSys.get_module_file_name_w(0u64, mut buffer, 1024u32)
+    if written == 0u32 || written >= 1024u32 { return .None }
+    .Some(utf16_to_str(buffer))
+}
+
+// ShellExecuteW returns an HINSTANCE > 32 on success.
+pub fn open_with_verb(target: str, verb: str) -> bool needs { WinSys } {
+    let result = if verb.len() == 0u64 {
+        WinSys.shell_execute_w(0u64, .None, utf16z(target), .None, .None, 1i32)
+    } else {
+        WinSys.shell_execute_w(0u64, .Some(utf16z(verb)), utf16z(target), .None, .None, 1i32)
+    }
+    result > 32u64
+}
+
+pub fn open_url(url: str) -> bool needs { WinSys } {
+    open_with_verb(url, "open")
+}
+
+pub fn open_path(path: str) -> bool needs { WinSys } {
+    open_with_verb(path, "open")
+}
+
+pub fn run_as_admin(path: str) -> bool needs { WinSys } {
+    open_with_verb(path, "runas")
+}
+
+// ---- Config / history / notes files (std.sys.Fs) ----
+// Paths are pure string joins so they are testable off Windows; the
+// caller supplies %APPDATA% (env_var("APPDATA") or std.sys.Env).
+
+pub fn heimdall_dir(appdata: str) -> str {
+    if appdata.ends_with("\\") { "${appdata}Heart" } else { "$appdata\\Heart" }
+}
+
+pub fn config_path(appdata: str) -> str { "${heimdall_dir(appdata)}\\config.toml" }
+pub fn history_path(appdata: str) -> str { "${heimdall_dir(appdata)}\\history.json" }
+pub fn log_path(appdata: str) -> str { "${heimdall_dir(appdata)}\\heart.log" }
+
+pub fn ensure_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(path)?
+}
+
+pub fn read_text_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) }
+    catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+}
+
+pub fn write_text_file(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.write_text(path, text)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+// Note append: read-modify-write (notes file is small; matches the
+// original's append-a-line behaviour, creating the file if absent).
+pub fn append_text_file(path: str, line: str) -> bool needs { std.sys.Fs } {
+    let existing = read_text_file(path) ?? ""
+    let sep = if existing.len() == 0u64 || existing.ends_with("\n") { "" } else { "\n" }
+    write_text_file(path, "$existing$sep$line\n")
+}
+
+// FILETIME ticks (100 ns since 1601) of last write, for config.toml
+// hot-reload polling; .None when the file does not exist.
+// WIN32_FILE_ATTRIBUTE_DATA: ftLastWriteTime is at byte offset 20.
+pub fn file_mtime_ticks(path: str) -> Option<u64> needs { WinSys } {
+    let data: Vec<u8> = Vec.filled<u8>(36u64, 0u8)
+    if WinSys.get_file_attributes_ex_w(utf16z(path), 0u32, mut data) == 0i32 {
+        return .None
+    }
+    let ticks: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        ticks |= data[20u64 + i].to_u64() << (8u64 * i)
+        i += 1u64
+    }
+    .Some(ticks)
+}
+
+// ---- GitHub update check (WinHTTP) ----
+
+// HTTPS GET of a text body; .None on any failure or non-200 status.
+// WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY = 4, WINHTTP_FLAG_SECURE = 0x00800000.
+pub fn https_get_text(host: str, path: str) -> Option<str> needs { WinSys } {
+    let session = WinSys.win_http_open(utf16z("Heart"), 4u32, .None, .None, 0u32)
+    if session == 0u64 { return .None }
+    let _ = WinSys.win_http_set_timeouts(session, 5000i32, 5000i32, 5000i32, 10000i32)
+    let connect = WinSys.win_http_connect(session, utf16z(host), 443u16, 0u32)
+    if connect == 0u64 {
+        let _ = WinSys.win_http_close_handle(session)
+        return .None
+    }
+    let request = WinSys.win_http_open_request(
+        connect, utf16z("GET"), utf16z(path), .None, .None, 0u64, 8388608u32)
+    if request == 0u64 {
+        let _ = WinSys.win_http_close_handle(connect)
+        let _ = WinSys.win_http_close_handle(session)
+        return .None
+    }
+    let headers = utf16z("Accept: application/vnd.github+json\r\nUser-Agent: Heart\r\n")
+    let body = fetch_body(request, headers)
+    let _ = WinSys.win_http_close_handle(request)
+    let _ = WinSys.win_http_close_handle(connect)
+    let _ = WinSys.win_http_close_handle(session)
+    body
+}
+
+priv fn fetch_body(request: u64, headers: Vec<u16>) -> Option<str> needs { WinSys } {
+    if WinSys.win_http_send_request(request, .Some(headers), 4294967295u32, 0u64, 0u32, 0u32, 0u64) == 0i32 {
+        return .None
+    }
+    if WinSys.win_http_receive_response(request, 0u64) == 0i32 { return .None }
+    // WINHTTP_QUERY_STATUS_CODE (19) | WINHTTP_QUERY_FLAG_NUMBER (0x20000000)
+    let status_bytes: Vec<u8> = Vec.filled<u8>(4u64, 0u8)
+    let status_len: Vec<u32> = [4u32]
+    let header_index: Vec<u32> = [0u32]
+    if WinSys.win_http_query_headers(request, 536870931u32, .None, mut status_bytes, mut status_len, mut header_index) == 0i32 {
+        return .None
+    }
+    let status = status_bytes[0u64].to_u32() | (status_bytes[1u64].to_u32() << 8u32)
+        | (status_bytes[2u64].to_u32() << 16u32) | (status_bytes[3u64].to_u32() << 24u32)
+    if status != 200u32 { return .None }
+    let out = std.bytes.Bytes.new()
+    let chunk: Vec<u8> = Vec.filled<u8>(8192u64, 0u8)
+    let read_count: Vec<u32> = [0u32]
+    while WinSys.win_http_read_data(request, mut chunk, 8192u32, mut read_count) != 0i32
+        && read_count[0u64] > 0u32 {
+        out.push_bytes(chunk[0u64..read_count[0u64].to_u64()])
+        if out.len() > 4194304u64 { break }
+    }
+    try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+// Raw releases/latest JSON; tag/asset parsing lives with the updater.
+pub fn github_latest_release_json() -> Option<str> needs { WinSys } {
+    https_get_text("api.github.com", "/repos/6oody/heart/releases/latest")
+}
+
+test "utf16 round trip" {
+    assert utf16_to_str(utf16z("Heart")) == "Heart"
+    assert utf16z("AB")[2u64] == 0u16
+    assert utf16_to_str(utf16z("caf\u{e9} \u{1f600}")) == "caf\u{e9} \u{1f600}"
+}
+
+test "data paths" {
+    assert config_path("C:\\Users\\x\\AppData\\Roaming")
+        == "C:\\Users\\x\\AppData\\Roaming\\Heart\\config.toml"
+    assert history_path("C:\\AppData\\") == "C:\\AppData\\Heart\\history.json"
+}

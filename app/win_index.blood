@@ -1,0 +1,1189 @@
+namespace heimdall_blood.win_index
+
+// Windows indexing layer for the Heimdall Blood port: fixed-drive
+// enumeration, NTFS MFT enumeration (FSCTL_ENUM_USN_DATA) with USN
+// journal tailing (FSCTL_CREATE/QUERY/READ_USN_JOURNAL), the
+// FindFirstFileW directory-walk fallback, snapshot save/load, the
+// \\.\pipe\heimdall-index-v1 named-pipe server/client, and the SCM
+// service host (dispatcher, control handler, install/uninstall) for
+// the SYSTEM indexer service. Mirrors the original Rust
+// heimdall-core ntfs.rs/walk.rs/snapshot.rs/proto.rs and
+// heimdall-indexer pipe.rs/service.rs (see
+// docs/original-inventory.md).
+//
+// Patterns adapted from KlugesBuch1/bluthund (MIT) disk.blood /
+// journal.blood (DeviceIoControl shapes, USN record layout),
+// Mr-sanabi/fileharbor-blood (MIT) scanner/src/volume.blood
+// (CreateFileW volume open, GetDriveTypeW) and p-otero/vein (MIT)
+// platform/win.blood (@c_fn/@c_symbol callbacks, memcpy cell access,
+// UTF-16 narrow/wide); code here is written for Heimdall.
+//
+// ---- package.blood merge (ffi) ----
+// ffi: Ffi {
+//     symbols: ["heimdall_blood_service_main",
+//         "heimdall_blood_service_handler", "memcpy",
+//         "GetLogicalDrives", "GetDriveTypeW", "GetVolumeInformationW",
+//         "FindFirstFileW", "FindNextFileW", "FindClose",
+//         "CreateFileW", "ReadFile", "WriteFile", "CloseHandle",
+//         "GetLastError", "DeviceIoControl", "CreateNamedPipeW",
+//         "ConnectNamedPipe", "DisconnectNamedPipe", "WaitNamedPipeW",
+//         "SetNamedPipeHandleState", "TransactNamedPipe",
+//         "FlushFileBuffers", "CreateEventW", "WaitForSingleObject",
+//         "GetEnvironmentVariableW", "CreateDirectoryW",
+//         "GetProcessHeap", "HeapAlloc", "GetCurrentProcess",
+//         "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+//         "LocalFree", "StartServiceCtrlDispatcherW",
+//         "RegisterServiceCtrlHandlerExW", "SetServiceStatus",
+//         "OpenSCManagerW", "CreateServiceW", "OpenServiceW",
+//         "StartServiceW", "ControlService", "DeleteService",
+//         "CloseServiceHandle", "OpenProcessToken",
+//         "GetTokenInformation"]
+//     windows: Link { libs: ["kernel32", "advapi32"] }
+// }
+//
+// Callers wire the service once at the root: provide { WinIndex }.
+// Every public fn below declares needs { WinIndex }; snapshot
+// encode/decode and the USN parser are pure.
+//
+// Admin/service limits (honest gaps):
+// - Opening \\.\C: and FSCTL_ENUM_USN_DATA / journal ioctls need
+//   elevation (admin or SYSTEM). Unelevated, mft_index/usn_poll
+//   return false and the caller must walk_index (the original's
+//   local fallback). is_elevated() tells which path will work.
+// - Hard links: the core Volume stores one name per record, so a
+//   hard-link add/rename replaces the stored name (original resolves
+//   links via OpenFileById/NtQueryInformationFile; not done here).
+// - Upserts append a fresh entry and tombstone the old one; the
+//   name arena grows until the next snapshot rebuild (core has no
+//   compaction API yet).
+// - Pipe security is the original SDDL (SYSTEM+admins full,
+//   authenticated users read/write, remote clients rejected), but
+//   there is no per-client impersonation/identity check beyond it.
+// - Service stop is polled between pipe clients (overlapped
+//   ConnectNamedPipe + 500 ms wait), so STOP_PENDING can last up to
+//   one in-flight request; no preshutdown drain beyond that.
+// - Snapshot format is this module's own ("HBLD" v1), NOT byte
+//   compatible with the Rust index.bin v2.
+
+pub const PIPE_NAME: str = "\\\\.\\pipe\\heimdall-index-v1"
+pub const SERVICE_NAME: str = "HeartIndexer"
+
+const INVALID_HANDLE: u64 = 0xffffffffffffffffu64
+const GENERIC_READ: u32 = 0x80000000u32
+const GENERIC_WRITE: u32 = 0x40000000u32
+const SHARE_ALL: u32 = 7u32
+const OPEN_EXISTING: u32 = 3u32
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000u32
+const FILE_FLAG_OVERLAPPED: u32 = 0x40000000u32
+const ATTR_DIRECTORY: u32 = 0x10u32
+const ATTR_HIDDEN: u32 = 0x2u32
+const ATTR_SYSTEM: u32 = 0x4u32
+const ATTR_REPARSE: u32 = 0x400u32
+const DRIVE_FIXED: u32 = 3u32
+const ERROR_MORE_DATA: u32 = 234u32
+const ERROR_PIPE_CONNECTED: u32 = 535u32
+const ERROR_IO_PENDING: u32 = 997u32
+const WAIT_TIMEOUT: u32 = 258u32
+
+// FSCTL codes (winioctl.h).
+const FSCTL_GET_NTFS_VOLUME_DATA: u32 = 0x00090064u32
+const FSCTL_ENUM_USN_DATA: u32 = 0x000900b3u32
+const FSCTL_CREATE_USN_JOURNAL: u32 = 0x000900e7u32
+const FSCTL_QUERY_USN_JOURNAL: u32 = 0x000900f4u32
+const FSCTL_READ_USN_JOURNAL: u32 = 0x000900bbu32
+
+// USN reason bits acted on by usn_poll.
+const USN_REASON_DATA_OVERWRITE: u32 = 0x1u32
+const USN_REASON_FILE_CREATE: u32 = 0x100u32
+const USN_REASON_FILE_DELETE: u32 = 0x200u32
+const USN_REASON_HARD_LINK_CHANGE: u32 = 0x400u32
+const USN_REASON_RENAME_OLD_NAME: u32 = 0x1000u32
+const USN_REASON_RENAME_NEW_NAME: u32 = 0x2000u32
+const USN_REASON_CLOSE: u32 = 0x80000000u32
+
+pub shareable extern service WinIndex {
+    // SCM callbacks (defined below with @c_fn).
+    @c_symbol("heimdall_blood_service_main") fn service_main_ptr() -> std.ffi.CFn<fn(u32, u64) -> ()>;
+    @c_symbol("heimdall_blood_service_handler") fn service_handler_ptr() -> std.ffi.CFn<fn(u32, u32, u64, u64) -> u32>;
+
+    // Raw memory (memcpy) for heap state cells shared with the SCM
+    // handler thread and wide-string addresses in service tables.
+    fn read64(@ptr mut to: [u64], from: u64, n: u64) -> u64 = "memcpy";
+    fn write64(to: u64, @ptr from: [u64], n: u64) -> u64 = "memcpy";
+    fn write16(to: u64, @ptr from: [u16], n: u64) -> u64 = "memcpy";
+
+    // Drives / volumes.
+    fn logical_drives() -> u32 = "GetLogicalDrives";
+    fn drive_type(@ptr root: [u16]) -> u32 = "GetDriveTypeW";
+    fn volume_info(@ptr root: [u16], name: u64, name_len: u32, mut serial: u32, mut max_component: u32, mut flags: u32, @ptr mut fs_name: [u16], fs_len: u32) -> i32 = "GetVolumeInformationW";
+
+    // Directory walk.
+    fn find_first(@ptr pattern: [u16], @ptr mut data: [u8]) -> u64 = "FindFirstFileW";
+    fn find_next(handle: u64, @ptr mut data: [u8]) -> i32 = "FindNextFileW";
+    fn find_close(handle: u64) -> i32 = "FindClose";
+
+    // Files, volumes, pipes (all handle I/O).
+    fn create_file(@ptr path: [u16], access: u32, share: u32, security: Option<std.ffi.Ptr<u8>>, disposition: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    fn read_file(handle: u64, @ptr mut into: [u8], len: u32, mut got: u32, overlapped: u64) -> i32 = "ReadFile";
+    fn write_file(handle: u64, @ptr from: [u8], len: u32, mut put: u32, overlapped: u64) -> i32 = "WriteFile";
+    fn close_handle(handle: u64) -> i32 = "CloseHandle";
+    fn last_error() -> u32 = "GetLastError";
+    fn device_control(handle: u64, code: u32, @ptr input: [u8], input_len: u32, @ptr mut output: [u8], output_len: u32, mut got: u32, overlapped: u64) -> i32 = "DeviceIoControl";
+    fn create_pipe(@ptr name: [u16], open_mode: u32, pipe_mode: u32, max_instances: u32, out_buf: u32, in_buf: u32, timeout: u32, @ptr security: [u64]) -> u64 = "CreateNamedPipeW";
+    fn create_pipe_plain(@ptr name: [u16], open_mode: u32, pipe_mode: u32, max_instances: u32, out_buf: u32, in_buf: u32, timeout: u32, security: Option<std.ffi.Ptr<u8>>) -> u64 = "CreateNamedPipeW";
+    fn connect_pipe(handle: u64, @ptr mut overlapped: [u8]) -> i32 = "ConnectNamedPipe";
+    fn disconnect_pipe(handle: u64) -> i32 = "DisconnectNamedPipe";
+    fn wait_pipe(@ptr name: [u16], timeout_ms: u32) -> i32 = "WaitNamedPipeW";
+    fn pipe_state(handle: u64, @ptr mode: [u32], max_collection: u64, collect_timeout: u64) -> i32 = "SetNamedPipeHandleState";
+    fn transact_pipe(handle: u64, @ptr from: [u8], from_len: u32, @ptr mut into: [u8], into_len: u32, mut got: u32, overlapped: u64) -> i32 = "TransactNamedPipe";
+    fn flush(handle: u64) -> i32 = "FlushFileBuffers";
+    fn create_event(security: Option<std.ffi.Ptr<u8>>, manual: i32, initial: i32, name: u64) -> u64 = "CreateEventW";
+    fn wait_object(handle: u64, timeout_ms: u32) -> u32 = "WaitForSingleObject";
+
+    // Environment / folders / heap / misc kernel32.
+    fn environment(@ptr name: [u16], @ptr mut value: [u16], len: u32) -> u32 = "GetEnvironmentVariableW";
+    fn create_dir(@ptr path: [u16], security: Option<std.ffi.Ptr<u8>>) -> i32 = "CreateDirectoryW";
+    fn heap() -> u64 = "GetProcessHeap";
+    fn heap_alloc(heap: u64, flags: u32, len: u64) -> u64 = "HeapAlloc";
+    fn current_process() -> u64 = "GetCurrentProcess";
+
+    // advapi32: SDDL, SCM, token.
+    fn sddl(@ptr text: [u16], version: u32, mut out: u64, len: u64) -> i32 = "ConvertStringSecurityDescriptorToSecurityDescriptorW";
+    fn local_free(at: u64) -> u64 = "LocalFree";
+    fn start_dispatcher(@ptr table: [u64]) -> i32 = "StartServiceCtrlDispatcherW";
+    fn register_handler(@ptr name: [u16], handler: u64, context: u64) -> u64 = "RegisterServiceCtrlHandlerExW";
+    fn set_status(handle: u64, @ptr status: [u32]) -> i32 = "SetServiceStatus";
+    fn open_scm(machine: u64, database: u64, access: u32) -> u64 = "OpenSCManagerW";
+    fn create_service(scm: u64, @ptr name: [u16], @ptr display: [u16], access: u32, kind: u32, start: u32, error_control: u32, @ptr exe: [u16], group: u64, tag: u64, deps: u64, account: u64, password: u64) -> u64 = "CreateServiceW";
+    fn open_service(scm: u64, @ptr name: [u16], access: u32) -> u64 = "OpenServiceW";
+    fn start_service(handle: u64, argc: u32, argv: u64) -> i32 = "StartServiceW";
+    fn control_service(handle: u64, control: u32, @ptr mut status: [u32]) -> i32 = "ControlService";
+    fn delete_service(handle: u64) -> i32 = "DeleteService";
+    fn close_service(handle: u64) -> i32 = "CloseServiceHandle";
+    fn open_token(process: u64, access: u32, mut token: u64) -> i32 = "OpenProcessToken";
+    fn token_info(token: u64, class: u32, @ptr mut into: [u8], len: u32, mut got: u32) -> i32 = "GetTokenInformation";
+}
+
+// ---- small helpers ----
+
+fn wide(t: str) -> Vec<u16> { std.sys.utf8_to_utf16_nul(t) }
+
+/// UTF-16 (no terminator needed) to str; stops at the first NUL,
+/// unpaired surrogates become U+FFFD.
+fn narrow(units: [u16]) -> str {
+    let n: u64 = 0u64
+    while n < units.len() && units[n] != 0u16 { n += 1u64 }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let u = units[i].to_u32()
+        i += 1u64
+        let scalar: u32 = if u >= 55296u32 && u < 56320u32 && i < n && units[i] >= 56320u16 && units[i] < 57344u16 {
+            let low = units[i].to_u32()
+            i += 1u64
+            65536u32 + ((u - 55296u32) << 10u32) + (low - 56320u32)
+        } else if u >= 55296u32 && u < 57344u32 { 65533u32 } else { u }
+        // Manual UTF-8 encode (names are short; no Builder dependency).
+        if scalar < 128u32 {
+            out.push_byte(scalar.to_u8())
+        } else if scalar < 2048u32 {
+            out.push_byte((192u32 | (scalar >> 6u32)).to_u8())
+            out.push_byte((128u32 | (scalar & 63u32)).to_u8())
+        } else if scalar < 65536u32 {
+            out.push_byte((224u32 | (scalar >> 12u32)).to_u8())
+            out.push_byte((128u32 | ((scalar >> 6u32) & 63u32)).to_u8())
+            out.push_byte((128u32 | (scalar & 63u32)).to_u8())
+        } else {
+            out.push_byte((240u32 | (scalar >> 18u32)).to_u8())
+            out.push_byte((128u32 | ((scalar >> 12u32) & 63u32)).to_u8())
+            out.push_byte((128u32 | ((scalar >> 6u32) & 63u32)).to_u8())
+            out.push_byte((128u32 | (scalar & 63u32)).to_u8())
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn u16_at(b: [u8], at: u64) -> u32 { std.bytes.load_u16_le(b, at).to_u32() }
+fn u32_at(b: [u8], at: u64) -> u32 { std.bytes.load_u32_le(b, at) }
+fn u64_at(b: [u8], at: u64) -> u64 { std.bytes.load_u64_le(b, at) }
+
+fn put_u32(mut b: [u8], at: u64, v: u32) {
+    let i: u64 = 0u64
+    while i < 4u64 {
+        b[at + i] = ((v >> (i * 8u64).to_u32()) & 255u32).to_u8()
+        i += 1u64
+    }
+}
+
+fn put_u64(mut b: [u8], at: u64, v: u64) {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        b[at + i] = ((v >> (i * 8u64).to_u32()) & 255u64).to_u8()
+        i += 1u64
+    }
+}
+
+fn flags_of(attrs: u32) -> u16 {
+    let f: u16 = 0u16
+    if attrs & ATTR_DIRECTORY != 0u32 { f = f | heimdall_blood.index.DIR }
+    if attrs & ATTR_HIDDEN != 0u32 { f = f | heimdall_blood.index.HIDDEN }
+    if attrs & ATTR_SYSTEM != 0u32 { f = f | heimdall_blood.index.SYSTEM }
+    f
+}
+
+/// "C:\\" from a drive letter byte, or "" if not A-Z/a-z.
+fn drive_root(letter: u8) -> str {
+    let up = if letter >= 97u8 && letter <= 122u8 { letter - 32u8 } else { letter }
+    if up < 65u8 || up > 90u8 { return "" }
+    let out = std.bytes.Bytes.with_capacity(3u64)
+    out.push_byte(up)
+    out.push_str(":\\")
+    out.to_str() ?? ""
+}
+
+/// Drive letter of "C:", "C:\\", "\\\\.\\C:" etc; 0 if none.
+fn drive_letter(drive: str) -> u8 {
+    let i: u64 = 0u64
+    while i + 1u64 < drive.len() {
+        let c = drive.byte(i)
+        if drive.byte(i + 1u64) == 58u8 && ((c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)) { return c }
+        i += 1u64
+    }
+    0u8
+}
+
+fn env_var(name: str) -> str needs { WinIndex } {
+    let value: Vec<u16> = Vec.filled(1024u64, 0u16)
+    let n = WinIndex.environment(wide(name).view_of(), mut value.view_of_mut(), 1024u32)
+    if n == 0u32 || n >= 1024u32 { "" } else { narrow(value.view_of()) }
+}
+
+/// Heap cell of `words` u64s, zeroed; 0 on failure. Used for state
+/// the SCM handler thread must touch (status handle, stop flag).
+fn cell_new(words: u64) -> u64 needs { WinIndex } {
+    WinIndex.heap_alloc(WinIndex.heap(), 8u32, words * 8u64)
+}
+
+fn cell_get(at: u64, word: u64) -> u64 needs { WinIndex } {
+    if at == 0u64 { return 0u64 }
+    let one: [u64; 1] = [0u64]
+    let _ = WinIndex.read64(mut one, at + word * 8u64, 8u64)
+    one[0]
+}
+
+fn cell_set(at: u64, word: u64, v: u64) needs { WinIndex } {
+    if at == 0u64 { return }
+    let one: [u64; 1] = [v]
+    let _ = WinIndex.write64(at + word * 8u64, one, 8u64)
+}
+
+/// Copy of `t` as NUL-terminated UTF-16 on the process heap; the
+/// address stays valid for the process lifetime (service tables).
+fn kept_wide(t: str) -> u64 needs { WinIndex } {
+    let units = wide(t)
+    let at = WinIndex.heap_alloc(WinIndex.heap(), 8u32, units.len() * 2u64)
+    if at != 0u64 { let _ = WinIndex.write16(at, units.view_of(), units.len() * 2u64) }
+    at
+}
+
+// ---- drives ----
+
+/// Roots ("C:\\", ...) for the set bits of a GetLogicalDrives mask.
+pub fn drives_from_mask(mask: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u32 = 0u32
+    while i < 26u32 {
+        if mask & (1u32 << i) != 0u32 { out.push(drive_root((65u32 + i).to_u8())) }
+        i += 1u32
+    }
+    out
+}
+
+/// Fixed local drives only (the original indexes fixed drives;
+/// removable/network volumes are skipped). Roots like "C:\\".
+pub fn list_drives() -> Vec<str> needs { WinIndex } {
+    let out: Vec<str> = []
+    for root in drives_from_mask(WinIndex.logical_drives()) {
+        if WinIndex.drive_type(wide(root).view_of()) == DRIVE_FIXED { out.push(root.clone()) }
+    }
+    out
+}
+
+/// True when the volume at `root` ("C:\\") reports NTFS.
+pub fn drive_is_ntfs(root: str) -> bool needs { WinIndex } {
+    let fs: Vec<u16> = Vec.filled(32u64, 0u16)
+    let serial: u32 = 0u32
+    let max_component: u32 = 0u32
+    let flags: u32 = 0u32
+    if WinIndex.volume_info(wide(root).view_of(), 0u64, 0u32, mut serial, mut max_component, mut flags, mut fs.view_of_mut(), 32u32) == 0i32 { return false }
+    narrow(fs.view_of()) == "NTFS"
+}
+
+/// True when this process token is elevated (admin / SYSTEM).
+/// MFT + journal access needs it; the walk fallback does not.
+pub fn is_elevated() -> bool needs { WinIndex } {
+    let token: u64 = 0u64
+    // TOKEN_QUERY = 0x8; TokenElevation class = 20, one DWORD.
+    if WinIndex.open_token(WinIndex.current_process(), 8u32, mut token) == 0i32 { return false }
+    defer { let _ = WinIndex.close_handle(token) }
+    let info: Vec<u8> = Vec.filled(4u64, 0u8)
+    let got: u32 = 0u32
+    if WinIndex.token_info(token, 20u32, mut info.view_of_mut(), 4u32, mut got) == 0i32 { return false }
+    u32_at(info.view_of(), 0u64) != 0u32
+}
+
+// ---- directory walk fallback ----
+
+/// One WIN32_FIND_DATAW (592 bytes): attrs u32 @0, cFileName
+/// WCHAR[260] @44. Returns (name, attrs).
+fn find_entry(data: [u8]) -> (str, u32) {
+    let units: Vec<u16> = Vec.filled(260u64, 0u16)
+    let i: u64 = 0u64
+    while i < 260u64 {
+        units[i] = u16_at(data, 44u64 + i * 2u64).to_u16()
+        i += 1u64
+    }
+    (narrow(units.view_of()), u32_at(data, 0u64))
+}
+
+/// Fill `volume` by walking `root` ("C:\\", "D:\\Games") with
+/// FindFirstFileW/FindNextFileW. Synthetic record ids are assigned
+/// sequentially above the current entry count, parented on
+/// volume.root_rec at the top; call on a fresh Volume (root/root_rec
+/// already set, e.g. Volume.new("C:\\", 5)). Reparse points are
+/// indexed but not descended (junction loops); unreadable folders
+/// are skipped, never fatal. Long paths get the \\?\ prefix
+/// internally; only names enter the index.
+pub fn walk_index(root: str, mut volume: heimdall_blood.index.Volume) needs { WinIndex } {
+    let base = if root.ends_with("\\") { root.clone() } else { "${root}\\" }
+    let start = if base.starts_with("\\\\?\\") || drive_letter(base) == 0u8 { base } else { "\\\\?\\${base}" }
+    // Stack of (folder path with trailing \, parent record).
+    let stack_paths: Vec<str> = [start]
+    let stack_parents: Vec<u32> = [volume.root_rec]
+    let next_rec: u32 = (volume.entries.len() + 16u64).to_u32()
+    while stack_paths.len() > 0u64 {
+        let folder = stack_paths.pop() ?? ""
+        let parent = stack_parents.pop() ?? volume.root_rec
+        let data: Vec<u8> = Vec.filled(592u64, 0u8)
+        let handle = WinIndex.find_first(wide("${folder}*").view_of(), mut data.view_of_mut())
+        if handle == INVALID_HANDLE { continue }
+        loop {
+            let entry = find_entry(data.view_of())
+            let name = entry.0
+            let attrs = entry.1
+            if name != "." && name != ".." && name.len() > 0u64 {
+                let rec = next_rec
+                next_rec += 1u32
+                volume.push(rec, parent, name, flags_of(attrs))
+                if attrs & ATTR_DIRECTORY != 0u32 && attrs & ATTR_REPARSE == 0u32 {
+                    stack_paths.push("${folder}${name}\\")
+                    stack_parents.push(rec)
+                }
+            }
+            if WinIndex.find_next(handle, mut data.view_of_mut()) == 0i32 { break }
+        }
+        let _ = WinIndex.find_close(handle)
+    }
+}
+
+// ---- NTFS MFT enumeration + USN journal ----
+
+/// Where a volume's USN journal tailing resumes. Persist beside the
+/// snapshot; journal_id/next_usn come from mft_index_state/usn_poll.
+@derive(Copy, Eq)
+pub struct UsnState {
+    pub journal_id: u64 = 0u64
+    pub next_usn: i64 = 0i64
+    pub serial: u64 = 0u64
+}
+
+/// One parsed USN_RECORD_V2 (name already decoded).
+pub struct UsnRecord {
+    pub rec: u32 = 0u32
+    pub parent: u32 = 0u32
+    pub reason: u32 = 0u32
+    pub attrs: u32 = 0u32
+    pub name: str = ""
+}
+
+/// Parse the USN_RECORD_V2 at `at` in `b`; None when truncated or
+/// not V2. Record layout: len u32@0, major u16@4, file ref u64@8,
+/// parent ref u64@16, usn i64@24, reason u32@40, attrs u32@52,
+/// name len u16@56, name off u16@58, UTF-16 name at name_off.
+/// References keep only the low 48 bits (record number).
+pub fn parse_usn_record(b: [u8], at: u64) -> Option<UsnRecord> {
+    if at + 60u64 > b.len() { return .None }
+    let len = u32_at(b, at).to_u64()
+    if len < 60u64 || at + len > b.len() { return .None }
+    if u16_at(b, at + 4u64) != 2u32 { return .None }
+    let name_len = u16_at(b, at + 56u64).to_u64()
+    let name_off = u16_at(b, at + 58u64).to_u64()
+    if name_off + name_len > len { return .None }
+    let units: Vec<u16> = Vec.filled(name_len / 2u64, 0u16)
+    let i: u64 = 0u64
+    while i < name_len / 2u64 {
+        units[i] = u16_at(b, at + name_off + i * 2u64).to_u16()
+        i += 1u64
+    }
+    .Some(UsnRecord {
+        rec: (u64_at(b, at + 8u64) & 0xffffffffffffu64).to_u32(),
+        parent: (u64_at(b, at + 16u64) & 0xffffffffffffu64).to_u32(),
+        reason: u32_at(b, at + 40u64),
+        attrs: u32_at(b, at + 52u64),
+        name: narrow(units.view_of()),
+    })
+}
+
+/// Open \\.\X: for ioctl work; INVALID_HANDLE when not elevated,
+/// not present, or not a volume.
+fn open_volume(drive: str) -> u64 needs { WinIndex } {
+    let letter = drive_letter(drive)
+    if letter == 0u8 { return INVALID_HANDLE }
+    let path = "\\\\.\\${drive_root(letter)[0u64..2u64]}"
+    WinIndex.create_file(wide(path).view_of(), GENERIC_READ, SHARE_ALL, .None, OPEN_EXISTING, 0u32, 0u64)
+}
+
+/// DeviceIoControl wrapper: bytes returned, or None on failure.
+fn ioctl(handle: u64, code: u32, input: [u8], mut output: [u8]) -> Option<u64> needs { WinIndex } {
+    let got: u32 = 0u32
+    if WinIndex.device_control(handle, code, input, input.len().to_u32(), mut output, output.len().to_u32(), mut got, 0u64) == 0i32 { return .None }
+    .Some(got.to_u64())
+}
+
+/// NTFS_VOLUME_DATA_BUFFER serial (i64 @0 of 96), 0 if the volume
+/// is not NTFS or the ioctl is refused.
+fn ntfs_serial(handle: u64) -> u64 needs { WinIndex } {
+    let out: Vec<u8> = Vec.filled(96u64, 0u8)
+    match ioctl(handle, FSCTL_GET_NTFS_VOLUME_DATA, [], mut out.view_of_mut()) {
+        .Some(got) => if got >= 8u64 { u64_at(out.view_of(), 0u64) } else { 0u64 },
+        .None => 0u64,
+    }
+}
+
+/// Create the journal if absent (default size), then query it.
+/// Returns (journal_id, first_usn, next_usn) or None.
+fn journal_query(handle: u64) -> Option<(u64, i64, i64)> needs { WinIndex } {
+    let create_in: Vec<u8> = Vec.filled(16u64, 0u8)
+    let scratch: Vec<u8> = Vec.filled(8u64, 0u8)
+    let _ = ioctl(handle, FSCTL_CREATE_USN_JOURNAL, create_in.view_of(), mut scratch.view_of_mut())
+    let out: Vec<u8> = Vec.filled(80u64, 0u8)
+    let got = ioctl(handle, FSCTL_QUERY_USN_JOURNAL, [], mut out.view_of_mut()) ?? 0u64
+    if got < 24u64 { return .None }
+    .Some((u64_at(out.view_of(), 0u64), u64_at(out.view_of(), 8u64).to_i64(), u64_at(out.view_of(), 16u64).to_i64()))
+}
+
+/// Insert or replace one record in `volume` (tombstone + append on
+/// change; no-op when name/parent/flags already match).
+fn upsert(mut volume: heimdall_blood.index.Volume, r: UsnRecord) {
+    if r.rec < 16u32 || r.name.len() == 0u64 { return }
+    match volume.entry_of(r.rec) {
+        .Some(i) => {
+            let e = volume.entries[i.to_u64()]
+            if e.parent == r.parent && e.flags == flags_of(r.attrs) && volume.name(i) == r.name { return }
+            volume.remove(r.rec)
+        },
+        .None => {},
+    }
+    volume.push(r.rec, r.parent, r.name, flags_of(r.attrs))
+}
+
+/// Enumerate the whole MFT of `drive` ("C:\\") into `volume` via
+/// FSCTL_ENUM_USN_DATA and seed `state` for usn_poll. False when
+/// not elevated / not NTFS / volume cannot be opened — caller then
+/// falls back to walk_index. Metadata records (<16, $MFT etc.) are
+/// skipped; the root directory is record 5, so parent chains end
+/// at volume.root_rec when the Volume was made with root_rec 5.
+pub fn mft_index_state(drive: str, mut volume: heimdall_blood.index.Volume, mut state: UsnState) -> bool needs { WinIndex } {
+    let handle = open_volume(drive)
+    if handle == INVALID_HANDLE { return false }
+    defer { let _ = WinIndex.close_handle(handle) }
+    let serial = ntfs_serial(handle)
+    if serial == 0u64 { return false }
+    // Query the journal first so changes during enumeration are
+    // replayed by the first usn_poll instead of being lost.
+    let journal = journal_query(handle)
+    let start_ref: u64 = 0u64
+    let out: Vec<u8> = Vec.filled(1048576u64, 0u8)
+    loop {
+        // MFT_ENUM_DATA_V0: start ref u64, low usn i64, high usn i64.
+        let input: Vec<u8> = Vec.filled(24u64, 0u8)
+        put_u64(mut input.view_of_mut(), 0u64, start_ref)
+        put_u64(mut input.view_of_mut(), 16u64, 0x7fffffffffffffffu64)
+        let got = ioctl(handle, FSCTL_ENUM_USN_DATA, input.view_of(), mut out.view_of_mut()) ?? 0u64
+        if got <= 8u64 { break }
+        let at: u64 = 8u64
+        while at + 60u64 <= got {
+            let len = u32_at(out.view_of(), at).to_u64()
+            if len < 60u64 || at + len > got { break }
+            match parse_usn_record(out.view_of(), at) {
+                .Some(r) => upsert(mut volume, r),
+                .None => {},
+            }
+            at += len
+        }
+        let next = u64_at(out.view_of(), 0u64)
+        if next <= start_ref { break }
+        start_ref = next
+    }
+    if volume.live == 0u32 { return false }
+    match journal {
+        .Some(j) => { state.journal_id = j.0; state.next_usn = j.2 },
+        .None => { state.journal_id = 0u64; state.next_usn = 0i64 },
+    }
+    state.serial = serial
+    true
+}
+
+/// mft_index_state without keeping journal state.
+pub fn mft_index(drive: str, mut volume: heimdall_blood.index.Volume) -> bool needs { WinIndex } {
+    let state = UsnState {}
+    mft_index_state(drive, mut volume, mut state)
+}
+
+/// Apply journal changes since state.next_usn to `volume`
+/// (create/rename-new/close upsert, delete/rename-old remove) and
+/// advance the state. False when not elevated, the journal was
+/// recreated/wrapped past us, or the volume serial changed — the
+/// caller must rebuild (mft_index or walk) and re-seed state.
+pub fn usn_poll(drive: str, mut volume: heimdall_blood.index.Volume, mut state: UsnState) -> bool needs { WinIndex } {
+    if state.journal_id == 0u64 { return false }
+    let handle = open_volume(drive)
+    if handle == INVALID_HANDLE { return false }
+    defer { let _ = WinIndex.close_handle(handle) }
+    if state.serial != 0u64 && ntfs_serial(handle) != state.serial { return false }
+    let journal = journal_query(handle)
+    match journal {
+        .Some(j) => {
+            if j.0 != state.journal_id || state.next_usn < j.1 { return false }
+        },
+        .None => return false,
+    }
+    let out: Vec<u8> = Vec.filled(1048576u64, 0u8)
+    loop {
+        // READ_USN_JOURNAL_DATA_V0 (40 bytes): start usn i64,
+        // reason mask u32, return-only-on-close u32, timeout u64,
+        // bytes-to-wait-for u64, journal id u64.
+        let input: Vec<u8> = Vec.filled(40u64, 0u8)
+        put_u64(mut input.view_of_mut(), 0u64, state.next_usn.to_u64())
+        put_u32(mut input.view_of_mut(), 8u64, 0xffffffffu32)
+        put_u64(mut input.view_of_mut(), 32u64, state.journal_id)
+        let got = ioctl(handle, FSCTL_READ_USN_JOURNAL, input.view_of(), mut out.view_of_mut()) ?? 0u64
+        if got < 8u64 { return false }
+        let next_usn = u64_at(out.view_of(), 0u64).to_i64()
+        let at: u64 = 8u64
+        while at + 60u64 <= got {
+            let len = u32_at(out.view_of(), at).to_u64()
+            if len < 60u64 || at + len > got { break }
+            match parse_usn_record(out.view_of(), at) {
+                .Some(r) => {
+                    if r.reason & (USN_REASON_FILE_DELETE | USN_REASON_RENAME_OLD_NAME) != 0u32 {
+                        if r.rec >= 16u32 { volume.remove(r.rec) }
+                    } else if r.reason & (USN_REASON_FILE_CREATE | USN_REASON_RENAME_NEW_NAME | USN_REASON_HARD_LINK_CHANGE | USN_REASON_CLOSE) != 0u32 {
+                        upsert(mut volume, r)
+                    }
+                },
+                .None => {},
+            }
+            at += len
+        }
+        if next_usn <= state.next_usn { break }
+        state.next_usn = next_usn
+        if got <= 8u64 { break }
+    }
+    true
+}
+
+// ---- snapshot save/load (own format, "HBLD" v1) ----
+// Layout, all little-endian: magic "HBLD", version u32=1,
+// root_len u32, root bytes, root_rec u32, entry_count u32, then per
+// live entry: rec u32, parent u32, flags u16, name_len u16, name
+// bytes. Deleted entries are dropped (this is the compaction).
+
+/// %ProgramData%\Heimdall\index.bin (the service snapshot path);
+/// "" when ProgramData is unset.
+pub fn snapshot_path() -> str needs { WinIndex } {
+    let base = env_var("ProgramData")
+    if base.len() == 0u64 { "" } else { "${base}\\Heart\\index.bin" }
+}
+
+/// Create %ProgramData%\Heimdall if needed; true when it exists.
+pub fn ensure_snapshot_dir() -> bool needs { WinIndex } {
+    let base = env_var("ProgramData")
+    if base.len() == 0u64 { return false }
+    let dir = "${base}\\Heart"
+    if WinIndex.create_dir(wide(dir).view_of(), .None) != 0i32 { return true }
+    WinIndex.last_error() == 183u32
+}
+
+pub fn snapshot_encode(volume: heimdall_blood.index.Volume) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(volume.memory_bytes() / 2u64 + 64u64)
+    out.push_str("HBLD")
+    out.push_u32_le(1u32)
+    out.push_u32_le(volume.root.len().to_u32())
+    out.push_str(volume.root)
+    out.push_u32_le(volume.root_rec)
+    out.push_u32_le(volume.live)
+    let i: u64 = 0u64
+    while i < volume.entries.len() {
+        let e = volume.entries[i]
+        if e.flags & heimdall_blood.index.DELETED == 0u16 {
+            out.push_u32_le(e.rec)
+            out.push_u32_le(e.parent)
+            out.push_u16_le(e.flags)
+            out.push_u16_le(e.name_len)
+            out.push_str(volume.name(i.to_u32()))
+        }
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decode into a fresh Volume; None on any format violation.
+pub fn snapshot_decode(data: [u8]) -> Option<heimdall_blood.index.Volume> {
+    if data.len() < 20u64 || data[0u64..4u64] != b"HBLD" { return .None }
+    if u32_at(data, 4u64) != 1u32 { return .None }
+    let root_len = u32_at(data, 8u64).to_u64()
+    let at: u64 = 12u64
+    if at + root_len + 8u64 > data.len() { return .None }
+    let root_bytes: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < root_len { root_bytes.push(data[at + i]); i += 1u64 }
+    let root = std.text.from_utf8_slice(root_bytes.view_of()) ?? ""
+    if root.len() == 0u64 && root_len > 0u64 { return .None }
+    at += root_len
+    let root_rec = u32_at(data, at)
+    let count = u32_at(data, at + 4u64).to_u64()
+    at += 8u64
+    let volume = heimdall_blood.index.Volume.new(root, root_rec)
+    let done: u64 = 0u64
+    while done < count {
+        if at + 12u64 > data.len() { return .None }
+        let rec = u32_at(data, at)
+        let parent = u32_at(data, at + 4u64)
+        let flags = u16_at(data, at + 8u64).to_u16()
+        let name_len = u16_at(data, at + 10u64).to_u64()
+        at += 12u64
+        if at + name_len > data.len() { return .None }
+        let name_bytes: Vec<u8> = []
+        let k: u64 = 0u64
+        while k < name_len { name_bytes.push(data[at + k]); k += 1u64 }
+        let name = std.text.from_utf8_slice(name_bytes.view_of()) ?? ""
+        if name.len() == 0u64 && name_len > 0u64 { return .None }
+        volume.push(rec, parent, name, flags)
+        at += name_len
+        done += 1u64
+    }
+    .Some(move volume)
+}
+
+/// Save `volume` to `path` (parent folder must exist; see
+/// ensure_snapshot_dir). False on any I/O error. Written through
+/// WinIndex (not std.sys.Fs) so the SCM service thread, which
+/// cannot provide std.sys.Host, can use it.
+pub fn snapshot_save(path: str, volume: heimdall_blood.index.Volume) -> bool needs { WinIndex } {
+    // CREATE_ALWAYS = 2.
+    let handle = WinIndex.create_file(wide(path).view_of(), GENERIC_WRITE, 0u32, .None, 2u32, 0u32, 0u64)
+    if handle == INVALID_HANDLE { return false }
+    defer { let _ = WinIndex.close_handle(handle) }
+    write_all(handle, snapshot_encode(volume).view_of())
+}
+
+/// Load a snapshot saved by snapshot_save; None when missing or
+/// corrupt. Caller checks freshness (mtime) itself, like the
+/// original's 30-minute rule.
+pub fn snapshot_load(path: str) -> Option<heimdall_blood.index.Volume> needs { WinIndex } {
+    let handle = WinIndex.create_file(wide(path).view_of(), GENERIC_READ, SHARE_ALL, .None, OPEN_EXISTING, 0u32, 0u64)
+    if handle == INVALID_HANDLE { return .None }
+    defer { let _ = WinIndex.close_handle(handle) }
+    let all: Vec<u8> = []
+    loop {
+        let chunk: Vec<u8> = Vec.filled(1048576u64, 0u8)
+        let got: u32 = 0u32
+        if WinIndex.read_file(handle, mut chunk.view_of_mut(), 1048576u32, mut got, 0u64) == 0i32 { return .None }
+        if got == 0u32 { break }
+        let i: u64 = 0u64
+        while i < got.to_u64() { all.push(chunk[i]); i += 1u64 }
+    }
+    snapshot_decode(all.view_of())
+}
+
+// ---- named pipe server / client ----
+// Wire format is heimdall_blood.proto framing: u32 LE length
+// (payload+1), op byte, payload. OP_SEARCH payload is the query
+// text; reply payload is matching full paths, one per line, capped
+// at 50. OP_STATUS reply payload is "entries=N live=N volumes=N".
+
+fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+/// Answer one decoded request against `volumes`; reply bytes in
+/// the Rust wire format (proto.blood). Search is token-fuzzy over
+/// folded names, top `limit` paths across all volumes.
+pub fn pipe_answer(
+    volumes: Vec<heimdall_blood.index.Volume>,
+    op: u8,
+    limit: u32,
+    query: str,
+) -> Vec<u8> {
+    if op == heimdall_blood.proto.OP_STATUS {
+        let live: u64 = 0u64
+        for v in volumes { live += v.live.to_u64() }
+        return heimdall_blood.proto.encode_status(volumes.len().to_u32(), live, true)
+    }
+    let hits: Vec<heimdall_blood.proto.Hit> = []
+    if op != heimdall_blood.proto.OP_SEARCH {
+        return heimdall_blood.proto.encode_results(hits, 0u64)
+    }
+    let parsed = heimdall_blood.query.parse(query, 0u64)
+    let cap = if limit == 0u32 { 40u64 } else { limit.to_u64() }
+    let total: u64 = 0u64
+    for v in volumes {
+        let top: Vec<heimdall_blood.search.Scored> = []
+        let arena = v.folded.view_of()
+        let j: u64 = 0u64
+        while j < v.entries.len() {
+            let e = v.entries[j]
+            if e.flags & heimdall_blood.index.DELETED == 0u16 && parsed.tokens.len() > 0u64 {
+                let name = arena[e.name_off.to_u64()..e.name_off.to_u64() + e.name_len.to_u64()]
+                let score: i64 = 0i64
+                let ok = true
+                for token in parsed.tokens {
+                    match heimdall_blood.search.fuzzy_score(token, name) {
+                        .Some(sc) => score += sc,
+                        .None => ok = false,
+                    }
+                }
+                if ok {
+                    total += 1u64
+                    heimdall_blood.search.top_k_push(
+                        mut top,
+                        heimdall_blood.search.Scored { index: j, score },
+                        cap,
+                    )
+                }
+            }
+            j += 1u64
+        }
+        for hit in top {
+            let idx = hit.index.to_u32()
+            hits.push(heimdall_blood.proto.Hit {
+                path: v.path(idx),
+                dir: v.entries[hit.index].flags & heimdall_blood.index.DIR != 0u16,
+                score: hit.score,
+            })
+        }
+    }
+    heimdall_blood.proto.encode_results(hits, total)
+}
+
+/// Create one pipe instance with the original SDDL (SYSTEM+admins
+/// full, authenticated users read/write); plain fallback if the
+/// SDDL conversion fails. Message type+readmode, reject remote
+/// clients, unlimited instances, 64 KiB buffers, overlapped so the
+/// connect wait can poll the stop cell.
+fn pipe_create() -> u64 needs { WinIndex } {
+    // PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+    // PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE |
+    // PIPE_REJECT_REMOTE_CLIENTS.
+    let open_mode = 0x3u32 | FILE_FLAG_OVERLAPPED
+    let pipe_mode = 0x4u32 | 0x2u32 | 0x8u32
+    let sd: u64 = 0u64
+    if WinIndex.sddl(wide("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)").view_of(), 1u32, mut sd, 0u64) != 0i32 && sd != 0u64 {
+        let sa: [u64; 3] = [24u64, sd, 0u64]
+        let handle = WinIndex.create_pipe(wide(PIPE_NAME).view_of(), open_mode, pipe_mode, 255u32, 65536u32, 65536u32, 0u32, sa)
+        let _ = WinIndex.local_free(sd)
+        if handle != INVALID_HANDLE { return handle }
+    }
+    WinIndex.create_pipe_plain(wide(PIPE_NAME).view_of(), open_mode, pipe_mode, 255u32, 65536u32, 65536u32, 0u32, .None)
+}
+
+fn write_all(handle: u64, data: [u8]) -> bool needs { WinIndex } {
+    let done: u64 = 0u64
+    while done < data.len() {
+        let put: u32 = 0u32
+        if WinIndex.write_file(handle, data[done..], (data.len() - done).to_u32(), mut put, 0u64) == 0i32 { return false }
+        if put == 0u32 { return false }
+        done += put.to_u64()
+    }
+    true
+}
+
+/// Serve one pipe client: wait for a connection (polling
+/// `stop_cell` word 0 every 500 ms when nonzero), read one framed
+/// request, write the framed reply, disconnect. False when stopped
+/// before a client arrived or the pipe could not be created;
+/// true after a client was handled (even a malformed one).
+pub fn pipe_serve_one(mut volumes: Vec<heimdall_blood.index.Volume>, stop_cell: u64) -> bool needs { WinIndex } {
+    let handle = pipe_create()
+    if handle == INVALID_HANDLE { return false }
+    defer { let _ = WinIndex.close_handle(handle) }
+    let event = WinIndex.create_event(.None, 1i32, 0i32, 0u64)
+    if event == 0u64 { return false }
+    defer { let _ = WinIndex.close_handle(event) }
+    // OVERLAPPED (32 bytes): hEvent at offset 24.
+    let overlapped: Vec<u8> = Vec.filled(32u64, 0u8)
+    put_u64(mut overlapped.view_of_mut(), 24u64, event)
+    if WinIndex.connect_pipe(handle, mut overlapped.view_of_mut()) == 0i32 {
+        let err = WinIndex.last_error()
+        if err == ERROR_PIPE_CONNECTED {
+            // Client beat us to it; already connected.
+        } else if err == ERROR_IO_PENDING {
+            loop {
+                if stop_cell != 0u64 && cell_get(stop_cell, 0u64) != 0u64 {
+                    let _ = WinIndex.disconnect_pipe(handle)
+                    return false
+                }
+                if WinIndex.wait_object(event, 500u32) != WAIT_TIMEOUT { break }
+            }
+        } else {
+            return false
+        }
+    }
+    defer { let _ = WinIndex.disconnect_pipe(handle) }
+    let buf: Vec<u8> = Vec.filled(65536u64, 0u8)
+    let got: u32 = 0u32
+    if WinIndex.read_file(handle, mut buf.view_of_mut(), 65536u32, mut got, 0u64) == 0i32 { return true }
+    match heimdall_blood.proto.decode_request(buf.view_of()[0u64..got.to_u64()]) {
+        .Some(pair) => {
+            let reply = pipe_answer(volumes, pair.0, pair.1, pair.2)
+            let _ = write_all(handle, reply.view_of())
+            let _ = WinIndex.flush(handle)
+        },
+        .None => {},
+    }
+    true
+}
+
+/// Serve clients until `stop_cell` word 0 becomes nonzero (or the
+/// pipe cannot be created). Returns clients handled. The service
+/// host runs usn_poll between calls by using pipe_serve_one in its
+/// own loop instead.
+pub fn pipe_serve(mut volumes: Vec<heimdall_blood.index.Volume>, stop_cell: u64) -> u64 needs { WinIndex } {
+    let served: u64 = 0u64
+    while stop_cell == 0u64 || cell_get(stop_cell, 0u64) == 0u64 {
+        if !pipe_serve_one(mut volumes, stop_cell) { break }
+        served += 1u64
+    }
+    served
+}
+
+/// Send one framed request to the indexer pipe and return the
+/// framed reply; None when no server answers within ~2 s (the
+/// launcher then uses its local index, like the original).
+pub fn pipe_client(request: [u8]) -> Option<Vec<u8>> needs { WinIndex } {
+    let _ = WinIndex.wait_pipe(wide(PIPE_NAME).view_of(), 2000u32)
+    let handle = WinIndex.create_file(wide(PIPE_NAME).view_of(), GENERIC_READ | GENERIC_WRITE, 0u32, .None, OPEN_EXISTING, 0u32, 0u64)
+    if handle == INVALID_HANDLE { return .None }
+    defer { let _ = WinIndex.close_handle(handle) }
+    let mode: [u32; 1] = [2u32]
+    let _ = WinIndex.pipe_state(handle, mode, 0u64, 0u64)
+    let out: Vec<u8> = Vec.filled(65536u64, 0u8)
+    let got: u32 = 0u32
+    if WinIndex.transact_pipe(handle, request, request.len().to_u32(), mut out.view_of_mut(), 65536u32, mut got, 0u64) != 0i32 {
+        out.truncate(got.to_u64())
+        return .Some(move out)
+    }
+    if WinIndex.last_error() != ERROR_MORE_DATA { return .None }
+    // Reply larger than one buffer: drain the rest of the message.
+    let all: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < got.to_u64() { all.push(out[i]); i += 1u64 }
+    loop {
+        let chunk: Vec<u8> = Vec.filled(65536u64, 0u8)
+        let n: u32 = 0u32
+        let ok = WinIndex.read_file(handle, mut chunk.view_of_mut(), 65536u32, mut n, 0u64)
+        let k: u64 = 0u64
+        while k < n.to_u64() { all.push(chunk[k]); k += 1u64 }
+        if ok != 0i32 { break }
+        if WinIndex.last_error() != ERROR_MORE_DATA { break }
+    }
+    .Some(move all)
+}
+
+/// Search the running indexer (Rust or Blood service, same wire
+/// format); hits, or None when the service is not answering.
+pub fn pipe_search(query: str, limit: u32) -> Option<Vec<heimdall_blood.proto.Hit>>
+    needs { WinIndex }
+{
+    let frame = heimdall_blood.proto.encode_request(
+        heimdall_blood.proto.OP_SEARCH,
+        limit,
+        query,
+    )
+    let reply = pipe_client(frame.view_of()) ?? return .None
+    match heimdall_blood.proto.decode_results(reply.view_of()) {
+        .Some(pair) => .Some(pair.0),
+        .None => .None,
+    }
+}
+
+/// (volumes, entries, ntfs) from the running indexer, or None.
+pub fn pipe_status() -> Option<(u32, u64, bool)> needs { WinIndex } {
+    let frame = heimdall_blood.proto.encode_request(
+        heimdall_blood.proto.OP_STATUS,
+        0u32,
+        "",
+    )
+    let reply = pipe_client(frame.view_of()) ?? return .None
+    heimdall_blood.proto.decode_status(reply.view_of())
+}
+
+// ---- SCM service host ----
+// State cell words shared with the handler thread (heap, above):
+//   0 = stop flag, 1 = SERVICE_STATUS_HANDLE, 2 = current state.
+// The handler only writes the cell and calls SetServiceStatus; all
+// indexing/pipe work stays on the service-main thread.
+
+const SERVICE_WIN32_OWN_PROCESS: u32 = 0x10u32
+const STATE_STOPPED: u32 = 1u32
+const STATE_START_PENDING: u32 = 2u32
+const STATE_STOP_PENDING: u32 = 3u32
+const STATE_RUNNING: u32 = 4u32
+const ACCEPT_STOP_SHUTDOWN_PRESHUTDOWN: u32 = 0x1u32 | 0x4u32 | 0x100u32
+
+fn report_state(cell: u64, state: u32, accept: u32) needs { WinIndex } {
+    cell_set(cell, 2u64, state.to_u64())
+    let handle = cell_get(cell, 1u64)
+    if handle == 0u64 { return }
+    // SERVICE_STATUS: type, state, controls accepted, win32 exit,
+    // service-specific exit, checkpoint, wait hint (ms).
+    let status: [u32; 7] = [SERVICE_WIN32_OWN_PROCESS, state, accept, 0u32, 0u32, 1u32, 5000u32]
+    let _ = WinIndex.set_status(handle, status)
+}
+
+/// SCM control handler (runs on an SCM thread). STOP / SHUTDOWN /
+/// PRESHUTDOWN set the stop flag; the main loop notices within one
+/// pipe-connect poll (500 ms) or after the in-flight request.
+@c_fn("heimdall_blood_service_handler")
+fn on_service_control(control: u32, _event: u32, _data: u64, context: u64) -> u32 needs { WinIndex } {
+    if control == 1u32 || control == 5u32 || control == 15u32 {
+        cell_set(context, 0u64, 1u64)
+        report_state(context, STATE_STOP_PENDING, 0u32)
+    } else if control == 4u32 {
+        report_state(context, cell_get(context, 2u64).to_u32(), ACCEPT_STOP_SHUTDOWN_PRESHUTDOWN)
+    }
+    0u32
+}
+
+/// Per-drive snapshot path: %ProgramData%\Heimdall\index-C.bin.
+fn snapshot_path_for(root: str) -> str needs { WinIndex } {
+    let base = env_var("ProgramData")
+    let letter = drive_letter(root)
+    if base.len() == 0u64 || letter == 0u8 { return "" }
+    let out = std.bytes.Bytes.with_capacity(base.len() + 24u64)
+    out.push_str(base)
+    out.push_str("\\Heart\\index-")
+    out.push_byte(if letter >= 97u8 && letter <= 122u8 { letter - 32u8 } else { letter })
+    out.push_str(".bin")
+    out.to_str() ?? ""
+}
+
+/// Build one volume per fixed drive: snapshot when present and
+/// matching, else MFT enumeration, else directory walk. Also seeds
+/// journal states (0 for walk volumes) and saves fresh snapshots.
+fn build_volumes() -> (Vec<heimdall_blood.index.Volume>, Vec<UsnState>, Vec<str>) needs { WinIndex } {
+    let volumes: Vec<heimdall_blood.index.Volume> = []
+    let states: Vec<UsnState> = []
+    let roots: Vec<str> = []
+    let _ = ensure_snapshot_dir()
+    for root in list_drives() {
+        let volume = heimdall_blood.index.Volume.new(root, 5u32)
+        let state = UsnState {}
+        let path = snapshot_path_for(root)
+        let loaded: Option<heimdall_blood.index.Volume> = if path.len() > 0u64 { snapshot_load(path) } else { .None }
+        match move loaded {
+            .Some(saved) => {
+                if saved.root == root && saved.live > 0u32 { volume = move saved }
+            },
+            .None => {},
+        }
+        if volume.live == 0u32 {
+            if !mft_index_state(root, mut volume, mut state) {
+                walk_index(root, mut volume)
+            }
+            if path.len() > 0u64 { let _ = snapshot_save(path, volume) }
+        } else {
+            // Snapshot hit: still seed the journal so tailing works;
+            // changes since the snapshot are replayed by usn_poll
+            // only from now on (full catch-up needs the saved USN,
+            // which this snapshot format does not store yet).
+            let handle = open_volume(root)
+            if handle != INVALID_HANDLE {
+                match journal_query(handle) {
+                    .Some(j) => { state.journal_id = j.0; state.next_usn = j.2; state.serial = ntfs_serial(handle) },
+                    .None => {},
+                }
+                let _ = WinIndex.close_handle(handle)
+            }
+        }
+        volumes.push(move volume)
+        states.push(state)
+        roots.push(root.clone())
+    }
+    (move volumes, move states, move roots)
+}
+
+/// Service entry point called by the SCM on its own thread:
+/// register the handler, build/load every fixed drive, report
+/// RUNNING, then serve the pipe, tailing each journal between
+/// clients, until STOP/SHUTDOWN. Walk volumes are not rescanned
+/// here (the original rescans every 30 min; with a blocking pipe
+/// wait that needs a timer thread — known gap).
+@c_fn("heimdall_blood_service_main")
+fn on_service_main(_argc: u32, _argv: u64) needs { WinIndex } {
+    let cell = cell_new(3u64)
+    if cell == 0u64 { return }
+    let handle = WinIndex.register_handler(wide(SERVICE_NAME).view_of(), WinIndex.service_handler_ptr().raw(), cell)
+    if handle == 0u64 { return }
+    cell_set(cell, 1u64, handle)
+    report_state(cell, STATE_START_PENDING, 0u32)
+    {
+        let built = build_volumes()
+        let volumes = built.0
+        let states = built.1
+        let roots = built.2
+        report_state(cell, STATE_RUNNING, ACCEPT_STOP_SHUTDOWN_PRESHUTDOWN)
+        while cell_get(cell, 0u64) == 0u64 {
+            if !pipe_serve_one(mut volumes, cell) { break }
+            let i: u64 = 0u64
+            while i < roots.len() {
+                if states[i].journal_id != 0u64 {
+                    let state = states[i]
+                    let _ = usn_poll(roots[i], mut volumes[i], mut state)
+                    states[i] = state
+                }
+                i += 1u64
+            }
+        }
+    }
+    report_state(cell, STATE_STOPPED, 0u32)
+}
+
+/// Hand this process to the SCM as the HeimdallIndexer service.
+/// Blocks until the service stops. False when not started by the
+/// SCM (e.g. run from a console — use the foreground path instead).
+pub fn service_run() -> bool needs { WinIndex } {
+    // SERVICE_TABLE_ENTRYW[2]: {name, main}, {NULL, NULL}.
+    let table: [u64; 4] = [kept_wide(SERVICE_NAME), WinIndex.service_main_ptr().raw(), 0u64, 0u64]
+    WinIndex.start_dispatcher(table) != 0i32
+}
+
+/// Install (or open) the auto-start SYSTEM service pointing at
+/// `exe_path` and start it. Needs admin; false on any SCM refusal.
+/// Account NULL = LocalSystem, like the original.
+pub fn service_install(exe_path: str) -> bool needs { WinIndex } {
+    // SC_MANAGER_ALL_ACCESS / SERVICE_ALL_ACCESS.
+    let scm = WinIndex.open_scm(0u64, 0u64, 0xf003fu32)
+    if scm == 0u64 { return false }
+    defer { let _ = WinIndex.close_service(scm) }
+    let service = WinIndex.create_service(scm, wide(SERVICE_NAME).view_of(), wide("Heart Indexer").view_of(), 0xf01ffu32, SERVICE_WIN32_OWN_PROCESS, 2u32, 1u32, wide(exe_path).view_of(), 0u64, 0u64, 0u64, 0u64, 0u64)
+    if service == 0u64 {
+        // Already exists (1073): open and start the existing one.
+        service = WinIndex.open_service(scm, wide(SERVICE_NAME).view_of(), 0xf01ffu32)
+        if service == 0u64 { return false }
+    }
+    defer { let _ = WinIndex.close_service(service) }
+    let _ = WinIndex.start_service(service, 0u32, 0u64)
+    true
+}
+
+/// Stop and delete the service. Needs admin; false when absent or
+/// the SCM refuses. A running service may finish stopping after
+/// this returns (deletion completes when handles close).
+pub fn service_uninstall() -> bool needs { WinIndex } {
+    let scm = WinIndex.open_scm(0u64, 0u64, 0xf003fu32)
+    if scm == 0u64 { return false }
+    defer { let _ = WinIndex.close_service(scm) }
+    let service = WinIndex.open_service(scm, wide(SERVICE_NAME).view_of(), 0xf01ffu32)
+    if service == 0u64 { return false }
+    defer { let _ = WinIndex.close_service(service) }
+    let status: [u32; 7] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    let _ = WinIndex.control_service(service, 1u32, mut status)
+    WinIndex.delete_service(service) != 0i32
+}
+
+// ---- tests (pure parts; Win32 calls need a Windows host) ----
+
+test "drive mask decode" {
+    let drives = drives_from_mask(0x4u32 | 0x8u32)
+    assert drives.len() == 2u64
+    assert drives[0] == "C:\\"
+    assert drives[1] == "D:\\"
+    assert drives_from_mask(0u32).len() == 0u64
+    assert drive_letter("\\\\.\\d:") == 100u8
+    assert drive_letter("nope") == 0u8
+}
+
+test "usn record parse" {
+    let b: Vec<u8> = Vec.filled(72u64, 0u8)
+    put_u32(mut b.view_of_mut(), 0u64, 72u32)
+    b[4] = 2u8
+    put_u64(mut b.view_of_mut(), 8u64, 0x000500000000002au64)
+    put_u64(mut b.view_of_mut(), 16u64, 5u64)
+    put_u32(mut b.view_of_mut(), 40u64, USN_REASON_FILE_CREATE)
+    put_u32(mut b.view_of_mut(), 52u64, ATTR_DIRECTORY)
+    b[56] = 10u8
+    b[58] = 60u8
+    let name = wide("Notes")
+    let i: u64 = 0u64
+    while i < 5u64 {
+        b[60u64 + i * 2u64] = (name[i] & 255u16).to_u8()
+        b[61u64 + i * 2u64] = (name[i] >> 8u16).to_u8()
+        i += 1u64
+    }
+    match parse_usn_record(b.view_of(), 0u64) {
+        .Some(r) => {
+            assert r.rec == 42u32
+            assert r.parent == 5u32
+            assert r.name == "Notes"
+            assert flags_of(r.attrs) == heimdall_blood.index.DIR
+        },
+        .None => assert false,
+    }
+    assert parse_usn_record(b.view_of(), 8u64).is_none()
+}
+
+test "snapshot roundtrip" {
+    let v = heimdall_blood.index.Volume.new("C:\\", 5u32)
+    v.push(10u32, 5u32, "Users", heimdall_blood.index.DIR)
+    v.push(11u32, 10u32, "Notes.md", heimdall_blood.index.HIDDEN)
+    v.push(12u32, 10u32, "gone.txt", 0u16)
+    v.remove(12u32)
+    match snapshot_decode(snapshot_encode(v).view_of()) {
+        .Some(back) => {
+            assert back.root == "C:\\"
+            assert back.live == 2u32
+            assert back.path(1u32) == "C:\\Users\\Notes.md"
+        },
+        .None => assert false,
+    }
+    assert snapshot_decode(b"junk").is_none()
+}
+
+test "pipe answer search and status" {
+    let v = heimdall_blood.index.Volume.new("C:\\", 5u32)
+    v.push(10u32, 5u32, "Report.pdf", 0u16)
+    v.push(11u32, 5u32, "photo.png", 0u16)
+    let volumes: Vec<heimdall_blood.index.Volume> = [move v]
+    let hits = pipe_answer(volumes, heimdall_blood.proto.OP_SEARCH, 40u32, "report")
+    match heimdall_blood.proto.decode_results(hits.view_of()) {
+        .Some(pair) => {
+            assert pair.0.len() == 1u64
+            assert pair.0[0u64].path == "C:\\Report.pdf"
+        },
+        .None => assert false,
+    }
+    let status = pipe_answer(volumes, heimdall_blood.proto.OP_STATUS, 0u32, "")
+    match heimdall_blood.proto.decode_status(status.view_of()) {
+        .Some(st) => assert st.1 == 2u64,
+        .None => assert false,
+    }
+}

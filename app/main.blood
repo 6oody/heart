@@ -1,0 +1,90 @@
+namespace heimdall_blood
+
+// Entry point for the Blood port: full Windows launcher (win_window +
+// win_apps + win_index + win_sys + sources + launcher over the portable
+// core). Modes: (none) launcher, --background hidden, bench, selftest,
+// core-bench [count] synthetic-index core benchmark, --service indexer
+// service host, --install-service / --uninstall-service.
+
+pub fn banner() -> str {
+    "Heart launcher\n"
+}
+
+priv fn run_bench(count: u64) -> str {
+    let v = heimdall_blood.index.Volume.new("C:\\", 5u32)
+    let i: u64 = 0u64
+    while i < count {
+        v.push((100u64 + i).to_u32(), 5u32, "report-$i.pdf", 0u16)
+        i += 1u64
+    }
+    let q = heimdall_blood.query.parse("report ext:pdf", 1000000u64)
+    let top: Vec<heimdall_blood.search.Scored> = []
+    let token = q.tokens[0u64]
+    let arena = v.folded.view_of()
+    let j: u64 = 0u64
+    while j < count {
+        let e = v.entries[j]
+        let name = arena[e.name_off.to_u64()..e.name_off.to_u64() + e.name_len.to_u64()]
+        match heimdall_blood.search.fuzzy_score(token, name) {
+            .Some(score) => heimdall_blood.search.top_k_push(mut top, heimdall_blood.search.Scored { index: j, score }, 20u64),
+            .None => {},
+        }
+        j += 1u64
+    }
+    let calc = heimdall_blood.calc.eval("2^10 * 3")
+    let calc_text = match calc { .Some(x) => heimdall_blood.calc.format(x), .None => "none" }
+    let encoded = heimdall_blood.b64.encode("heimdall")
+    let decoded = heimdall_blood.b64.decode_text(encoded)
+    let frame = heimdall_blood.proto.encode_request(heimdall_blood.proto.OP_SEARCH, 40u32, "report")
+    let round_trip = heimdall_blood.proto.decode_request(frame)
+    let top_index = if top.len() > 0u64 { top[0u64].index } else { 0u64 }
+    let top_path = v.path(top_index.to_u32())
+    "count=${count} live=${v.live} memory_bytes=${v.memory_bytes()} top=${top.len()} top_path=${top_path} calc=${calc_text} b64=${decoded.is_some()} proto=${round_trip.is_some()}\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let args = std.os.args()
+    if args.len() > 0u64 && args[0u64] == "core-bench" {
+        provide { std.Unsafe } { provide { heimdall_blood.win_window.WinWindow } {
+            let _ = heimdall_blood.win_window.attach_parent_console()
+        } }
+        let count: u64 = if args.len() > 1u64 {
+            try { std.num.parse_u64(args[1u64])? } catch { std.Malformed { .. } => 100000u64, std.Overflow { .. } => 100000u64 }
+        } else { 100000u64 }
+        provide { std.sys.Host } {
+            let _ = try { std.sys.Stdio.write_out(run_bench(count))? } catch { std.sys.IoError { .. } => () }
+        }
+        return 0u8
+    }
+    provide { std.Unsafe } { provide {
+        std.sys.Host,
+        heimdall_blood.win_window.WinWindow,
+        heimdall_blood.win_apps.WinApps,
+        heimdall_blood.win_index.WinIndex,
+        heimdall_blood.win_sys.WinSys,
+    } {
+        for arg in args {
+            if arg == "--service" {
+                return if heimdall_blood.win_index.service_run() { 0u8 } else { 1u8 }
+            }
+            if arg == "--install-service" {
+                let exe = if args.len() > 1u64 { args[1u64] } else { "heart.exe" }
+                return if heimdall_blood.win_index.service_install(exe) { 0u8 } else { 1u8 }
+            }
+            if arg == "--uninstall-service" {
+                return if heimdall_blood.win_index.service_uninstall() { 0u8 } else { 1u8 }
+            }
+        }
+        heimdall_blood.launcher.run()
+    } }
+}
+
+test "banner text" {
+    assert banner().contains("Heart")
+}
+
+test "bench core wired" {
+    let out = run_bench(100u64)
+    assert out.contains("live=100")
+    assert out.contains("calc=3072")
+}

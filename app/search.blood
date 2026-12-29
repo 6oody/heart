@@ -1,0 +1,112 @@
+namespace heimdall_blood.search
+
+// Fuzzy subsequence scoring for the Blood port.
+// The Rust original (crates/heimdall-core/src/search.rs) has a staged
+// SIMD prefilter + ranking pipeline; this is the portable scoring core.
+// Exact ranking parity is tracked in REPORT.md.
+
+pub fn fuzzy_score(token: [u8], name: [u8]) -> Option<i64> {
+    if token.len() == 0u64 { return .Some(0i64) }
+    if token.len() > name.len() { return .None }
+    let ti: u64 = 0u64
+    let ni: u64 = 0u64
+    let score: i64 = 0i64
+    let prev_match: i64 = -2i64
+    let first_match: u64 = 0u64
+    let matched_any = false
+    while ni < name.len() && ti < token.len() {
+        if name[ni] == token[ti] {
+            if !matched_any { first_match = ni; matched_any = true }
+            score += 10i64
+            if ni == 0u64 {
+                score += 40i64
+            } else {
+                let prev = name[ni - 1u64]
+                if prev == 32u8 || prev == 45u8 || prev == 95u8 || prev == 46u8 || prev == 92u8 || prev == 47u8 {
+                    score += 30i64
+                }
+                if prev >= 97u8 && prev <= 122u8 && name[ni] >= 65u8 && name[ni] <= 90u8 {
+                    score += 25i64
+                }
+            }
+            if prev_match + 1i64 == ni.to_i64() { score += 15i64 }
+            prev_match = ni.to_i64()
+            ti += 1u64
+        }
+        ni += 1u64
+    }
+    if ti < token.len() { return .None }
+    score -= first_match.to_i64() * 2i64
+    score -= (name.len() - token.len()).to_i64()
+    if name.len() == token.len() { score += 100i64 }
+    .Some(score)
+}
+
+pub fn contains_bytes(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0u64 { return true }
+    if needle.len() > haystack.len() { return false }
+    let i: u64 = 0u64
+    while i + needle.len() <= haystack.len() {
+        let ok = true
+        let j: u64 = 0u64
+        while j < needle.len() {
+            if haystack[i + j] != needle[j] { ok = false }
+            j += 1u64
+        }
+        if ok { return true }
+        i += 1u64
+    }
+    false
+}
+
+@derive(Copy, Eq) pub struct Scored {
+    pub index: u64 = 0u64
+    pub score: i64 = 0i64
+}
+
+// Bounded top-k by insertion; k is tiny (visible rows), so this avoids
+// sorting the whole candidate set and keeps allocations at zero after warmup.
+pub fn top_k_push(mut top: Vec<Scored>, item: Scored, k: u64) {
+    if k == 0u64 { return }
+    if top.len() < k {
+        top.push(item)
+    } else {
+        let worst: u64 = 0u64
+        let i: u64 = 1u64
+        while i < top.len() {
+            if top[i].score < top[worst].score { worst = i }
+            i += 1u64
+        }
+        if item.score > top[worst].score {
+            top[worst] = item
+        } else {
+            return
+        }
+    }
+    // keep descending by score (insertion sort, k small)
+    let i: u64 = 1u64
+    while i < top.len() {
+        let cur = top[i]
+        let j = i
+        while j > 0u64 && top[j - 1u64].score < cur.score {
+            top[j] = top[j - 1u64]
+            j -= 1u64
+        }
+        top[j] = cur
+        i += 1u64
+    }
+}
+
+test "fuzzy scoring" {
+    assert fuzzy_score("chr", "chrome").is_some()
+    assert fuzzy_score("xyz", "chrome") == .None
+    assert contains_bytes("report.pdf", "port")
+    assert !contains_bytes("report.pdf", "ports")
+    let top: Vec<Scored> = []
+    top_k_push(mut top, Scored { index: 1u64, score: 10i64 }, 2u64)
+    top_k_push(mut top, Scored { index: 2u64, score: 30i64 }, 2u64)
+    top_k_push(mut top, Scored { index: 3u64, score: 20i64 }, 2u64)
+    assert top.len() == 2u64
+    assert top[0u64].index == 2u64
+    assert top[1u64].index == 3u64
+}

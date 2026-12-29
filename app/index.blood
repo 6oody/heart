@@ -1,0 +1,202 @@
+namespace heimdall_blood.index
+
+// Port of the in-memory index layout from
+// crates/heimdall-core/src/index.rs: 16-byte entries, one name arena,
+// one case-folded twin arena at identical offsets, paths rebuilt on demand.
+
+pub const DIR: u16 = 1u16
+pub const HIDDEN: u16 = 2u16
+pub const SYSTEM: u16 = 4u16
+pub const DELETED: u16 = 32768u16
+pub const NONE: u32 = 4294967295u32
+
+@derive(Copy, Eq) pub struct Entry {
+    pub rec: u32 = 0u32
+    pub parent: u32 = 0u32
+    pub name_off: u32 = 0u32
+    pub name_len: u16 = 0u16
+    pub flags: u16 = 0u16
+}
+
+pub struct Volume {
+    pub root: str = ""
+    pub root_rec: u32 = 0u32
+    pub entries: Vec<Entry> = []
+    pub names: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub folded: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub rec_map: Vec<u32> = []
+    pub live: u32 = 0u32
+    pub gen: u64 = 0u64
+}
+
+pub fn Volume.new(root: str, root_rec: u32) -> Volume {
+    let v = Volume { root: root.clone(), root_rec }
+    v.names.push_byte(0u8)
+    v.folded.push_byte(0u8)
+    v
+}
+
+priv fn Volume.append_name(mut v: Volume, name: str) -> (u32, u16) {
+    let off = v.names.len().to_u32()
+    v.names.push_str(name)
+    v.names.push_byte(0u8)
+    let i: u64 = 0u64
+    while i < name.len() {
+        let c = name.byte(i)
+        v.folded.push_byte(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+        i += 1u64
+    }
+    v.folded.push_byte(0u8)
+    (off, name.len().to_u16())
+}
+
+priv fn Volume.map_rec(mut v: Volume, rec: u32, idx: u32) {
+    let r = rec.to_u64()
+    while v.rec_map.len() <= r {
+        v.rec_map.push(NONE)
+    }
+    v.rec_map[r] = idx
+}
+
+pub fn Volume.push(mut v: Volume, rec: u32, parent: u32, name: str, flags: u16) {
+    let idx = v.entries.len().to_u32()
+    let placed = v.append_name(name)
+    v.entries.push(Entry { rec, parent, name_off: placed.0, name_len: placed.1, flags })
+    v.map_rec(rec, idx)
+    v.live += 1u32
+    v.gen += 1u64
+}
+
+pub fn Volume.entry_of(v: Volume, rec: u32) -> Option<u32> {
+    if v.rec_map.len() == 0u64 {
+        // Compacted volume: entries are in ascending rec order
+        // (MFT enumeration and walk both assign ascending), so a
+        // binary search replaces the rec_map.
+        let lo: u64 = 0u64
+        let hi = v.entries.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            let r = v.entries[mid].rec
+            if r == rec {
+                if v.entries[mid].flags & DELETED != 0u16 { return .None }
+                return .Some(mid.to_u32())
+            }
+            if r < rec { lo = mid + 1u64 } else { hi = mid }
+        }
+        return .None
+    }
+    let r = rec.to_u64()
+    if r >= v.rec_map.len() { return .None }
+    let idx = v.rec_map[r]
+    if idx == NONE { .None } else { .Some(idx) }
+}
+
+pub fn Volume.name(v: Volume, i: u32) -> str {
+    let e = v.entries[i.to_u64()]
+    v.names.to_str_range(e.name_off.to_u64(), e.name_off.to_u64() + e.name_len.to_u64()) ?? ""
+}
+
+pub fn Volume.folded_name(v: Volume, i: u32) -> Vec<u8> {
+    let e = v.entries[i.to_u64()]
+    let out: Vec<u8> = Vec.with_capacity<u8>(e.name_len.to_u64())
+    let bytes = v.folded.view_of()
+    let k: u64 = 0u64
+    while k < e.name_len.to_u64() {
+        out.push(bytes[e.name_off.to_u64() + k])
+        k += 1u64
+    }
+    out
+}
+
+pub fn Volume.remove(mut v: Volume, rec: u32) {
+    match v.entry_of(rec) {
+        .Some(i) => {
+            let e = v.entries[i.to_u64()]
+            if e.flags & DELETED == 0u16 {
+                v.entries[i.to_u64()] = Entry { rec: e.rec, parent: e.parent, name_off: e.name_off, name_len: e.name_len, flags: e.flags | DELETED }
+                v.live -= 1u32
+                v.gen += 1u64
+            }
+            if rec.to_u64() < v.rec_map.len() { v.rec_map[rec.to_u64()] = NONE }
+        },
+        .None => {},
+    }
+}
+
+pub fn Volume.path(v: Volume, i: u32) -> str {
+    let parts: Vec<u32> = []
+    let rec = v.entries[i.to_u64()].parent
+    let hops: u64 = 0u64
+    while rec != v.root_rec && hops <= 128u64 {
+        match v.entry_of(rec) {
+            .Some(idx) => {
+                parts.push(idx)
+                let parent = v.entries[idx.to_u64()].parent
+                if parent == rec { break }
+                rec = parent
+            },
+            .None => break,
+        }
+        hops += 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(v.root.len() + 64u64)
+    out.push_str(v.root)
+    let k = parts.len()
+    while k > 0u64 {
+        k -= 1u64
+        out.push_str(v.name(parts[k]))
+        out.push_byte(92u8)
+    }
+    out.push_str(v.name(i))
+    out.to_str() ?? ""
+}
+
+pub fn Volume.memory_bytes(v: Volume) -> u64 {
+    v.entries.cap() * 16u64 + v.names.cap() + v.folded.cap() + v.rec_map.cap() * 4u64
+}
+
+// Exact-size copy of every array and drop rec_map (entry_of falls
+// back to binary search). Push-growth doubling otherwise retains up
+// to ~2x capacity per array. Launcher-local volumes only: a
+// compacted volume must not take upserts (service volumes stay
+// uncompacted). Caller should std.mem.trim_heap() afterwards to
+// return the freed growth buffers to the OS.
+pub fn Volume.compact(mut v: Volume) {
+    v.entries = v.entries.slice(0u64, v.entries.len())
+    let names = std.bytes.Bytes.with_capacity(v.names.len())
+    names.push_bytes(v.names.view_of())
+    v.names = move names
+    let folded = std.bytes.Bytes.with_capacity(v.folded.len())
+    folded.push_bytes(v.folded.view_of())
+    v.folded = move folded
+    let empty: Vec<u32> = []
+    v.rec_map = move empty
+}
+
+test "index paths and removal" {
+    let v = Volume.new("C:\\", 5u32)
+    v.push(10u32, 5u32, "Users", DIR)
+    v.push(11u32, 10u32, "Ethan", DIR)
+    v.push(12u32, 11u32, "Notes.md", 0u16)
+    assert v.path(2u32) == "C:\\Users\\Ethan\\Notes.md"
+    assert v.live == 3u32
+    v.remove(11u32)
+    assert v.live == 2u32
+    assert v.entry_of(11u32) == .None
+    assert v.memory_bytes() > 0u64
+}
+
+test "index compact drops rec_map and keeps paths" {
+    let v = Volume.new("C:\\", 5u32)
+    v.push(10u32, 5u32, "Users", DIR)
+    v.push(11u32, 10u32, "Ethan", DIR)
+    v.push(12u32, 11u32, "Notes.md", 0u16)
+    v.compact()
+    assert v.rec_map.len() == 0u64
+    assert v.entries.cap() == 3u64
+    assert v.path(2u32) == "C:\\Users\\Ethan\\Notes.md"
+    assert v.entry_of(11u32) == .Some(1u32)
+    v.remove(11u32)
+    assert v.entry_of(11u32) == .None
+    assert v.live == 2u32
+}

@@ -1,0 +1,2369 @@
+namespace heimdall_blood.launcher
+
+// Launcher glue / state machine for the Heimdall Blood port: the piece
+// that wires win_window + win_apps + win_index + win_sys + sources to
+// the portable core (query/search/index/calc/b64 via sources).
+//
+// Wiring (root, e.g. main.blood -- not owned here):
+//   provide {
+//       std.sys.Host,
+//       heimdall_blood.win_window.WinWindow,
+//       heimdall_blood.win_apps.WinApps,
+//       heimdall_blood.win_index.WinIndex,
+//       heimdall_blood.win_sys.WinSys,
+//   } { heimdall_blood.launcher.run() }
+// package.blood must also merge the ffi symbol/lib lists documented at
+// the top of win_window.blood, win_apps.blood, win_index.blood and
+// win_sys.blood.
+//
+// Modes (args scanned anywhere):
+//   (none)         claim single instance, index, show; Home toggles
+//   --background   same but start hidden (autostart; tray + hotkey live)
+//   bench [query]  no window: list apps/drives, build the real index
+//                  (MFT where possible, walk otherwise), print counts
+//                  and per-sample result counts/top hit, exit 0
+//   selftest       no window, no FFI: synthetic apps/volume/windows,
+//                  print passed/total counts, exit 0 iff all pass
+//
+// Behaviour: second launch signals the running instance to show
+// (claim_instance); Esc / Alt+F4 (Close) / focus loss hide, keeping the
+// query; tray Open/Quit/Settings; typing edits the query (caret at end
+// in this version); Up/Down/PgUp/PgDn/Home/End/Ctrl+J/K move; Enter
+// opens/launches/switches/copies by row kind; Ctrl+Enter reveals in
+// Explorer; Ctrl+Shift+Enter runs as admin; Alt+Enter properties;
+// Ctrl+C copies the selected payload/path; Ctrl+A clears; Ctrl+
+// Backspace deletes a word. Results merge apps + files (all drives) +
+// sources rows (settings/system/Heimdall/web/note/help, and calc/b64
+// which sources already produces -- not duplicated here), ranked by
+// score; `>` switches open windows; note/b64/b64d/g/ddg/yt/gh/wiki/`?`
+// are exclusive source modes, as in the original.
+//
+// Known gaps vs the Rust original (docs/original-inventory.md): index
+// build is synchronous at startup (no indexer-service pipe client, no
+// USN tailing, no snapshot load yet -- win_index has the pieces); no
+// history/frecency/pins, preview pane, settings page (tray/Heimdall
+// Settings opens `?` help), config file, path browsing/Tab completion,
+// paste (win_apps has copy but no clipboard read), icons, glass/theme
+// config (system light/dark + accent only), update version compare,
+// Flow import, Start-with-Windows toggle (no exe-path API to pass to
+// win_sys.set_autostart). File size/date filters (size:/mod:) parse but
+// cannot filter: core Volume entries carry no metadata.
+
+// macOS Tahoe Spotlight geometry (DIPs), measured from the reference
+// screenshot normalized to a 680pt panel: search field 64, row 56,
+// icon 32, radius 24, query 26, title 17, subtitle 13. 40 margin for
+// shadow/glass; panel height shrinks with fewer rows.
+const WIDTH: i32 = 680i32
+const HEADER_H: i32 = 64i32
+const ROW_H: i32 = 56i32
+const PAD: i32 = 8i32
+const MARGIN: i32 = 40i32
+const RADIUS: i32 = 24i32
+const VISIBLE: u64 = 7u64
+// Everything-style: no extension filtering, hundreds of results kept
+// and scrollable (wheel / PgUp / PgDn / arrows), Flow-style.
+const MAX_ROWS: u64 = 600u64
+const FILE_TOP_K: u64 = 200u64
+const PIPE_LIMIT: u32 = 500u32
+const QUERY_MAX: u64 = 512u64
+
+// Virtual-key codes (win_window KeyEvent.code); mods are its MOD_* bits.
+const VK_BACK: u32 = 8u32
+const VK_TAB: u32 = 9u32
+const VK_RETURN: u32 = 13u32
+const VK_ESCAPE: u32 = 27u32
+const VK_SPACE: u32 = 32u32
+const VK_PRIOR: u32 = 33u32
+const VK_NEXT: u32 = 34u32
+const VK_END: u32 = 35u32
+const VK_HOME: u32 = 36u32
+const VK_UP: u32 = 38u32
+const VK_DOWN: u32 = 40u32
+const VK_DELETE: u32 = 46u32
+const VK_A: u32 = 65u32
+const VK_C: u32 = 67u32
+const VK_J: u32 = 74u32
+const VK_K: u32 = 75u32
+const VK_V: u32 = 86u32
+const VK_X: u32 = 88u32
+
+@derive(Copy, Eq) enum Kind { App, File, Window, Source }
+
+@derive(Copy, Eq) enum Outcome { Stay, Hide, Quit, Refresh, Rebuild }
+
+@derive(Copy, Eq) enum EnterMode { Open, Reveal, Admin, Properties }
+
+struct Row {
+    title: str = ""
+    subtitle: str = ""
+    label: str = ""
+    kind: Kind = .Source
+    action: heimdall_blood.sources.ActionKind = .Help
+    payload: str = ""
+    hwnd: u64 = 0u64
+    score: i64 = 0i64
+}
+
+struct State {
+    instance_mutex: u64 = 0u64
+    query: str = ""
+    rows: Vec<Row> = []
+    selected: u64 = 0u64
+    scroll: u64 = 0u64
+    visible: bool = false
+    caret_on: bool = true
+    blink_count: u64 = 0u64
+    suppress_space: bool = false
+    status: str = ""
+    light: bool = false
+    accent: u32 = 0u32
+    apps: Vec<heimdall_blood.win_apps.AppEntry> = []
+    volumes: Vec<heimdall_blood.index.Volume> = []
+    drive_count: u64 = 0u64
+    mft_count: u64 = 0u64
+    live_entries: u64 = 0u64
+    // True when the indexer service holds the index and file rows
+    // come over the pipe (no local volumes -- the light path, like
+    // the original). pipe_failed latches a dead service so we do
+    // not retry it on every keystroke.
+    pipe_mode: bool = false
+    pipe_failed: bool = false
+    shown_at: u64 = 0u64
+    last_toggle: u64 = 0u64
+    focused: bool = false
+    // Open/selection springs (original k/zeta) + icon cache.
+    op_x: f64 = 1.0
+    op_v: f64 = 0.0
+    zoom_x: f64 = 1.0
+    zoom_v: f64 = 0.0
+    sel_x: f64 = 0.0
+    sel_v: f64 = 0.0
+    anim_last: u64 = 0u64
+    defer_icons: bool = true
+    icon_keys: Vec<str> = []
+    icon_handles: Vec<u64> = []
+}
+
+// ---- small pure helpers ---------------------------------------------------
+
+priv fn print_line(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(s)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+// Diagnostic log beside the exe (start/hotkey/show/hide/quit only).
+priv fn log_line(msg: str) needs { heimdall_blood.win_sys.WinSys, std.sys.Fs, heimdall_blood.win_window.WinWindow } {
+    match heimdall_blood.win_sys.exe_path() {
+        .Some(exe) => {
+            let path = "${parent_dir(exe)}\\heart.log"
+            let line = "${heimdall_blood.win_window.tick_ms()} $msg"
+            let existing = heimdall_blood.win_sys.read_text_file(path) ?? ""
+            if existing.len() > 32768u64 {
+                let _ = heimdall_blood.win_sys.write_text_file(path, "$line\n")
+            } else {
+                let _ = heimdall_blood.win_sys.append_text_file(path, line)
+            }
+        },
+        .None => {},
+    }
+}
+
+priv fn clip(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { s.clone() } else { "${s[0u64..s.floor_char_boundary(max_bytes)]}..." }
+}
+
+priv fn parent_dir(path: str) -> str {
+    let cut: u64 = 0u64
+    let found = false
+    let i: u64 = 0u64
+    while i < path.len() {
+        if path.byte(i) == 92u8 { cut = i; found = true }
+        i += 1u64
+    }
+    if !found { "" } else if cut <= 2u64 { path[0u64..cut + 1u64].clone() } else { path[0u64..cut].clone() }
+}
+
+priv fn file_name(path: str) -> str {
+    let cut: u64 = 0u64
+    let found = false
+    let i: u64 = 0u64
+    while i < path.len() {
+        if path.byte(i) == 92u8 { cut = i; found = true }
+        i += 1u64
+    }
+    if found && cut + 1u64 < path.len() {
+        path[cut + 1u64..path.len()].clone()
+    } else {
+        path.clone()
+    }
+}
+
+// Everything-style type label: the file extension, uppercased
+// ("PDF", "EXE", ...); "folder" for dirs, "file" when no extension.
+priv fn ext_label(name: str, is_dir: bool) -> str {
+    if is_dir { return "folder" }
+    let dot: u64 = 0u64
+    let found = false
+    let i: u64 = 0u64
+    while i < name.len() {
+        if name.byte(i) == 46u8 { dot = i; found = true }
+        i += 1u64
+    }
+    if !found || dot == 0u64 || dot + 1u64 >= name.len() { return "file" }
+    let ext = name[dot + 1u64..name.len()]
+    if ext.len() > 12u64 { return "file" }
+    let out = std.bytes.Bytes.with_capacity(ext.len())
+    let j: u64 = 0u64
+    while j < ext.len() {
+        let c = ext.byte(j)
+        out.push_byte(if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c })
+        j += 1u64
+    }
+    out.to_str() ?? "file"
+}
+
+priv fn starts_with_bytes(a: [u8], prefix: [u8]) -> bool {
+    if prefix.len() > a.len() { return false }
+    let i: u64 = 0u64
+    while i < prefix.len() {
+        if a[i] != prefix[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ends_with_bytes(a: [u8], suffix: [u8]) -> bool {
+    if suffix.len() > a.len() { return false }
+    let off = a.len() - suffix.len()
+    let i: u64 = 0u64
+    while i < suffix.len() {
+        if a[off + i] != suffix[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+// First whitespace-delimited word of `q`, ASCII-folded ("" when empty).
+priv fn first_word(q: str) -> str {
+    let end: u64 = 0u64
+    while end < q.len() && q.byte(end) != 32u8 && q.byte(end) != 9u8 { end += 1u64 }
+    let folded = heimdall_blood.query.fold(q[0u64..end])
+    std.bytes.Bytes.from_vec(move folded).to_str() ?? ""
+}
+
+// Prefix modes where sources owns the whole list (original behaviour).
+priv fn exclusive_sources(q: str) -> bool {
+    if q.starts_with("?") { return true }
+    let w = first_word(q)
+    w == "note" || w == "b64" || w == "b64d" || w == "g" || w == "ddg"
+        || w == "yt" || w == "gh" || w == "wiki"
+}
+
+// Sum of per-token fuzzy scores; .None when any token misses.
+priv fn token_score(tokens: Vec<Vec<u8>>, folded_name: [u8]) -> Option<i64> {
+    let total: i64 = 0i64
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        match heimdall_blood.search.fuzzy_score(tokens[i], folded_name) {
+            .Some(s) => total += s,
+            .None => return .None,
+        }
+        i += 1u64
+    }
+    .Some(total)
+}
+
+priv fn source_label(action: heimdall_blood.sources.ActionKind) -> str {
+    match action {
+        .Setting => "setting",
+        .Web => "web",
+        .System => "system",
+        .Heimdall => "heart",
+        .Note => "note",
+        .Calc => "calc",
+        .Base64 => "base64",
+        .Help => "help",
+    }
+}
+
+priv fn source_score(action: heimdall_blood.sources.ActionKind, pos: u64, exclusive: bool) -> i64 {
+    if exclusive { return 100000i64 - pos.to_i64() }
+    match action {
+        .Calc => 100000i64 - pos.to_i64(),
+        .Base64 => 100000i64 - pos.to_i64(),
+        .System => 460i64 - pos.to_i64() * 10i64,
+        .Heimdall => 460i64 - pos.to_i64() * 10i64,
+        .Setting => 420i64 - pos.to_i64() * 10i64,
+        .Note => 400i64 - pos.to_i64() * 10i64,
+        .Help => 400i64 - pos.to_i64() * 10i64,
+        .Web => -1000i64 - pos.to_i64(),
+    }
+}
+
+// ---- result merge / ranking -------------------------------------------------
+
+// Rebuild state.rows from the current query. Source/window rows are
+// passed in (fetched by refresh_now) so this stays pure and testable.
+priv fn refresh(
+    mut l: State,
+    source_rows: Vec<heimdall_blood.sources.Row>,
+    window_rows: Vec<heimdall_blood.win_apps.WinEntry>,
+    pipe_hits: Vec<heimdall_blood.proto.Hit>,
+) {
+    let rows: Vec<Row> = []
+    let q = l.query.trim()
+    let window_mode = q.starts_with(">")
+    let exclusive = !window_mode && exclusive_sources(q)
+
+    if window_mode {
+        let filter = heimdall_blood.query.parse(q[1u64..q.len()], 0u64)
+        let pos: u64 = 0u64
+        for win in window_rows {
+            let score: i64 = if filter.tokens.len() == 0u64 {
+                1000i64 - pos.to_i64()
+            } else {
+                match token_score(filter.tokens, heimdall_blood.query.fold(win.title)) {
+                    .Some(s) => 320i64 + s,
+                    .None => match token_score(filter.tokens, heimdall_blood.query.fold(win.exe)) {
+                        .Some(s) => 300i64 + s,
+                        .None => -1i64,
+                    },
+                }
+            }
+            if score >= 0i64 {
+                rows.push(Row {
+                    title: win.title.clone(),
+                    subtitle: win.exe.clone(),
+                    label: "window",
+                    kind: .Window,
+                    hwnd: win.hwnd,
+                    score,
+                })
+            }
+            pos += 1u64
+        }
+    } else {
+        // Sources first (calc/b64/settings/system/web/note/help).
+        let pos: u64 = 0u64
+        for src in source_rows {
+            rows.push(Row {
+                title: src.title.clone(),
+                subtitle: src.subtitle.clone(),
+                label: source_label(src.action_kind),
+                kind: .Source,
+                action: src.action_kind,
+                payload: src.payload.clone(),
+                score: source_score(src.action_kind, pos, exclusive),
+            })
+            pos += 1u64
+        }
+
+        if !exclusive {
+            let parsed = heimdall_blood.query.parse(l.query, 0u64)
+            if q.len() == 0u64 {
+                // Empty query: apps in shell order (no frecency yet).
+                let pos2: u64 = 0u64
+                for app in l.apps {
+                    if pos2 >= MAX_ROWS { break }
+                    rows.push(Row {
+                        title: app.name.clone(),
+                        subtitle: app.aumid_or_path.clone(),
+                        label: heimdall_blood.win_apps.kind_label(app.kind),
+                        kind: .App,
+                        payload: app.aumid_or_path.clone(),
+                        score: 1000i64 - pos2.to_i64(),
+                    })
+                    pos2 += 1u64
+                }
+            } else {
+                if parsed.tokens.len() > 0u64 {
+                    for app in l.apps {
+                        let folded = heimdall_blood.query.fold(app.name)
+                        match token_score(parsed.tokens, folded) {
+                            .Some(s) => {
+                                let prefix = if starts_with_bytes(folded, parsed.tokens[0u64]) { 80i64 } else { 0i64 }
+                                rows.push(Row {
+                                    title: app.name.clone(),
+                                    subtitle: app.aumid_or_path.clone(),
+                                    label: heimdall_blood.win_apps.kind_label(app.kind),
+                                    kind: .App,
+                                    payload: app.aumid_or_path.clone(),
+                                    score: 320i64 + s + prefix,
+                                })
+                            },
+                            .None => {},
+                        }
+                    }
+                }
+                if l.pipe_mode {
+                    for hit in pipe_hits {
+                        rows.push(Row {
+                            title: file_name(hit.path),
+                            subtitle: parent_dir(hit.path),
+                            label: ext_label(file_name(hit.path), hit.dir),
+                            kind: .File,
+                            payload: hit.path.clone(),
+                            score: hit.score - (hit.path.len() / 24u64).to_i64(),
+                        })
+                    }
+                } else {
+                    add_file_rows(mut rows, l, parsed)
+                }
+            }
+        }
+    }
+
+    // Rank: indices sorted best-first (rows are few after top-k caps).
+    let order: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < rows.len() { order.push(i); i += 1u64 }
+    let a: u64 = 1u64
+    while a < order.len() {
+        let cur = order[a]
+        let b = a
+        while b > 0u64 && rows[order[b - 1u64]].score < rows[cur].score {
+            order[b] = order[b - 1u64]
+            b -= 1u64
+        }
+        order[b] = cur
+        a += 1u64
+    }
+    let ranked: Vec<Row> = []
+    let k: u64 = 0u64
+    while k < order.len() && k < MAX_ROWS {
+        ranked.push(rows[order[k]].clone())
+        k += 1u64
+    }
+    l.rows = ranked
+    l.selected = 0u64
+    l.scroll = 0u64
+    l.sel_x = 0.0
+    l.sel_v = 0.0
+}
+
+// File/folder rows from every indexed volume, top-k per volume.
+priv fn add_file_rows(mut rows: Vec<Row>, l: State, parsed: heimdall_blood.query.Query) {
+    let filter_only = parsed.tokens.len() == 0u64
+        && (parsed.exts.len() > 0u64 || parsed.within.len() > 0u64
+            || parsed.kind != heimdall_blood.query.Kind.Any)
+    if parsed.tokens.len() == 0u64 && !filter_only { return }
+    for v in l.volumes {
+        let top: Vec<heimdall_blood.search.Scored> = []
+        let arena = v.folded.view_of()
+        let j: u64 = 0u64
+        while j < v.entries.len() {
+            let e = v.entries[j]
+            if e.flags & heimdall_blood.index.DELETED == 0u16 {
+                let is_dir = e.flags & heimdall_blood.index.DIR != 0u16
+                let kind_ok = match parsed.kind {
+                    .Any => true,
+                    .Files => !is_dir,
+                    .Dirs => is_dir,
+                }
+                if kind_ok {
+                    let name = arena[e.name_off.to_u64()..e.name_off.to_u64() + e.name_len.to_u64()]
+                    if ext_ok(parsed, name) {
+                        let score: i64 = if parsed.tokens.len() == 0u64 {
+                            10i64
+                        } else {
+                            match token_score(parsed.tokens, name) {
+                                .Some(s) => s + if is_dir { 30i64 } else { 0i64 },
+                                .None => -1i64,
+                            }
+                        }
+                        if score >= 0i64 && path_ok(v, j.to_u32(), parsed) {
+                            heimdall_blood.search.top_k_push(
+                                mut top,
+                                heimdall_blood.search.Scored { index: j, score },
+                                FILE_TOP_K,
+                            )
+                        }
+                    }
+                }
+            }
+            j += 1u64
+        }
+        for hit in top {
+            let idx = hit.index.to_u32()
+            let path = v.path(idx)
+            let is_dir = v.entries[hit.index].flags & heimdall_blood.index.DIR != 0u16
+            rows.push(Row {
+                title: v.name(idx),
+                subtitle: parent_dir(path),
+                label: ext_label(v.name(idx), is_dir),
+                kind: .File,
+                payload: path.clone(),
+                score: hit.score - (path.len() / 24u64).to_i64(),
+            })
+        }
+    }
+}
+
+priv fn ext_ok(parsed: heimdall_blood.query.Query, folded_name: [u8]) -> bool {
+    if parsed.exts.len() == 0u64 { return true }
+    let i: u64 = 0u64
+    while i < parsed.exts.len() {
+        let ext = parsed.exts[i]
+        // Name must end in ".ext" (ext itself is stored dotless, folded).
+        if folded_name.len() > ext.len()
+            && folded_name[folded_name.len() - ext.len() - 1u64] == 46u8
+            && ends_with_bytes(folded_name, ext) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+// in:/-in: checks; only paid when the query uses them.
+priv fn path_ok(
+    v: heimdall_blood.index.Volume,
+    idx: u32,
+    parsed: heimdall_blood.query.Query,
+) -> bool {
+    if parsed.within.len() == 0u64 && parsed.exclude.len() == 0u64 { return true }
+    let folded_path = heimdall_blood.query.fold(v.path(idx))
+    if parsed.excludes_path(folded_path) { return false }
+    let i: u64 = 0u64
+    while i < parsed.within.len() {
+        if !heimdall_blood.search.contains_bytes(folded_path, parsed.within[i]) { return false }
+        i += 1u64
+    }
+    true
+}
+
+// Fetch the live inputs refresh() needs, then refresh.
+priv fn refresh_now(mut l: State)
+    needs {
+        heimdall_blood.win_apps.WinApps,
+        heimdall_blood.win_index.WinIndex,
+    }
+{
+    let q = l.query.trim()
+    let no_hits: Vec<heimdall_blood.proto.Hit> = []
+    if q.starts_with(">") {
+        let no_sources: Vec<heimdall_blood.sources.Row> = []
+        refresh(mut l, no_sources, heimdall_blood.win_apps.list_windows(), no_hits)
+    } else {
+        let no_windows: Vec<heimdall_blood.win_apps.WinEntry> = []
+        let hits: Vec<heimdall_blood.proto.Hit> = []
+        if l.pipe_mode && q.len() > 0u64 && !exclusive_sources(q) {
+            match heimdall_blood.win_index.pipe_search(l.query, PIPE_LIMIT) {
+                .Some(found) => hits = found,
+                .None => {
+                    // Service died: fall back to a local index once.
+                    l.pipe_mode = false
+                    l.pipe_failed = true
+                    build_index(mut l)
+                },
+            }
+        }
+        refresh(mut l, heimdall_blood.sources.match_sources(l.query), no_windows, hits)
+    }
+}
+
+priv fn move_selection(mut l: State, delta: i64) {
+    if l.rows.len() == 0u64 { l.selected = 0u64; l.scroll = 0u64; return }
+    let next = l.selected.to_i64() + delta
+    let last = (l.rows.len() - 1u64).to_i64()
+    l.selected = if next < 0i64 { 0u64 } else if next > last { last.to_u64() } else { next.to_u64() }
+    if l.selected < l.scroll { l.scroll = l.selected }
+    if l.selected >= l.scroll + VISIBLE { l.scroll = l.selected - VISIBLE + 1u64 }
+}
+
+// Mouse-wheel delta (120 per notch) -> rows to move, Flow-style
+// 3 rows per notch, sign flipped so wheel-down moves down the list.
+priv fn wheel_rows(delta: i32) -> i64 {
+    if delta == 0i32 { return 0i64 }
+    let notches = (if delta > 0i32 { delta } else { 0i32 - delta }) / 120i32
+    let rows = (if notches < 1i32 { 1i32 } else { notches }) * 3i32
+    if delta > 0i32 { 0i64 - rows.to_i64() } else { rows.to_i64() }
+}
+
+// ---- query editing ----------------------------------------------------------
+
+priv fn pop_char(mut s: str) {
+    if s.len() > 0u64 {
+        s = s[0u64..s.floor_char_boundary(s.len() - 1u64)].clone()
+    }
+}
+
+priv fn delete_word(mut s: str) {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 32u8 { end -= 1u64 }
+    while end > 0u64 && s.byte(end - 1u64) != 32u8 { end -= 1u64 }
+    s = s[0u64..s.floor_char_boundary(end)].clone()
+}
+
+// Append typed text, dropping control scalars (WM_CHAR sends Backspace/
+// Enter/Esc/Ctrl-letters here too; those are handled as Key events).
+priv fn on_text(mut l: State, text: str) -> Outcome {
+    if l.suppress_space {
+        l.suppress_space = false
+        if text == " " { return .Stay }
+    }
+    let clean = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0u64
+    while i < text.len() {
+        let c = text.byte(i)
+        if c >= 32u8 && c != 127u8 { clean.push_byte(c) }
+        i += 1u64
+    }
+    let cleaned = clean.to_str() ?? ""
+    if cleaned.len() == 0u64 { return .Stay }
+    if l.query.len() + cleaned.len() > QUERY_MAX { return .Stay }
+    l.query.push(cleaned)
+    l.status = ""
+    .Refresh
+}
+
+// ---- activation ---------------------------------------------------------------
+
+priv fn appdata_dir() -> Option<str> needs { heimdall_blood.win_sys.WinSys } {
+    heimdall_blood.win_sys.env_var("APPDATA")
+}
+
+priv fn append_note(text: str) -> bool
+    needs { heimdall_blood.win_sys.WinSys, std.sys.Fs }
+{
+    match appdata_dir() {
+        .Some(appdata) => {
+            let dir = heimdall_blood.win_sys.heimdall_dir(appdata)
+            let _ = try { heimdall_blood.win_sys.ensure_dir(dir)?; true }
+                catch { std.sys.IoError { .. } => false }
+            heimdall_blood.win_sys.append_text_file("${dir}\\notes.md", "$text\n")
+        },
+        .None => false,
+    }
+}
+
+priv fn open_config() -> bool
+    needs { heimdall_blood.win_sys.WinSys, std.sys.Fs }
+{
+    match appdata_dir() {
+        .Some(appdata) => {
+            let dir = heimdall_blood.win_sys.heimdall_dir(appdata)
+            let _ = try { heimdall_blood.win_sys.ensure_dir(dir)?; true }
+                catch { std.sys.IoError { .. } => false }
+            let path = heimdall_blood.win_sys.config_path(appdata)
+            if heimdall_blood.win_sys.read_text_file(path).is_none() {
+                let _ = heimdall_blood.win_sys.write_text_file(
+                    path,
+                    "# Heart config (Blood port: not read yet)\n",
+                )
+            }
+            heimdall_blood.win_sys.open_path(path)
+        },
+        .None => false,
+    }
+}
+
+priv fn system_action(mut l: State, id: str) -> Outcome
+    needs { heimdall_blood.win_apps.WinApps, heimdall_blood.win_sys.WinSys }
+{
+    let ok = if id == "lock" {
+        heimdall_blood.win_sys.lock()
+    } else if id == "sleep" {
+        heimdall_blood.win_sys.sleep()
+    } else if id == "hibernate" {
+        if heimdall_blood.win_sys.hibernate_supported() {
+            heimdall_blood.win_sys.hibernate()
+        } else {
+            l.status = "Hibernate is not supported on this PC"
+            return .Stay
+        }
+    } else if id == "restart" {
+        heimdall_blood.win_sys.restart()
+    } else if id == "shutdown" {
+        heimdall_blood.win_sys.shutdown()
+    } else if id == "sign-out" {
+        heimdall_blood.win_sys.sign_out()
+    } else if id == "empty-recycle-bin" {
+        heimdall_blood.win_sys.empty_recycle_bin()
+    } else if id == "windows-settings" {
+        heimdall_blood.win_apps.launch("ms-settings:")
+    } else {
+        false
+    }
+    if ok { .Hide } else { l.status = "Could not run: $id"; .Stay }
+}
+
+priv fn heimdall_action(mut l: State, id: str) -> Outcome
+    needs { heimdall_blood.win_sys.WinSys, std.sys.Fs }
+{
+    if id == "quit" { return .Quit }
+    if id == "rebuild-index" { return .Rebuild }
+    if id == "settings" {
+        // No settings page yet; help lists every surface instead.
+        l.query = "?"
+        return .Refresh
+    }
+    if id == "open-config" {
+        if open_config() { return .Hide }
+        l.status = "Could not open the config file"
+        return .Stay
+    }
+    if id == "check-updates" {
+        l.status = match heimdall_blood.win_sys.github_latest_release_json() {
+            .Some(_) => "Update check reached GitHub (version compare not wired yet)",
+            .None => "Update check failed (offline?)",
+        }
+        return .Stay
+    }
+    if id == "import-flow" {
+        l.status = "Flow Launcher import is not wired yet"
+        return .Stay
+    }
+    l.status = "Unknown Heart command: $id"
+    .Stay
+}
+
+priv fn activate(mut l: State, mode: EnterMode) -> Outcome
+    needs {
+        heimdall_blood.win_apps.WinApps,
+        heimdall_blood.win_sys.WinSys,
+        std.sys.Fs,
+    }
+{
+    if l.rows.len() == 0u64 { return .Stay }
+    let row = l.rows[l.selected].clone()
+
+    if row.kind == .Window {
+        if heimdall_blood.win_apps.activate(row.hwnd) { return .Hide }
+        l.status = "Could not switch to that window"
+        return .Stay
+    }
+
+    if row.kind == .Source {
+        match row.action {
+            .Calc => return copy_row(mut l, row),
+            .Base64 => return copy_row(mut l, row),
+            .Help => {
+                l.query = row.payload.clone()
+                return .Refresh
+            },
+            .Note => {
+                if row.payload.len() == 0u64 { return .Stay }
+                if append_note(row.payload) { return .Hide }
+                l.status = "Could not append to the notes file"
+                return .Stay
+            },
+            .System => return system_action(mut l, row.payload),
+            .Heimdall => return heimdall_action(mut l, row.payload),
+            .Setting => return launch_row(mut l, row, mode),
+            .Web => return launch_row(mut l, row, mode),
+        }
+    }
+
+    // App / File rows.
+    match mode {
+        .Open => launch_row(mut l, row, mode),
+        .Reveal => {
+            if heimdall_blood.win_apps.reveal(row.payload)
+                || heimdall_blood.win_apps.launch(row.payload) {
+                .Hide
+            } else {
+                l.status = "Could not reveal: ${row.title}"
+                .Stay
+            }
+        },
+        .Admin => {
+            if heimdall_blood.win_apps.launch_admin(row.payload) {
+                .Hide
+            } else {
+                l.status = "Could not run as administrator: ${row.title}"
+                .Stay
+            }
+        },
+        .Properties => {
+            if heimdall_blood.win_sys.open_with_verb(row.payload, "properties") {
+                .Hide
+            } else {
+                l.status = "Could not open properties: ${row.title}"
+                .Stay
+            }
+        },
+    }
+}
+
+priv fn copy_row(mut l: State, row: Row) -> Outcome
+    needs { heimdall_blood.win_apps.WinApps }
+{
+    if row.payload.len() == 0u64 { return .Stay }
+    if heimdall_blood.win_apps.copy_text(row.payload) {
+        .Hide
+    } else {
+        l.status = "Could not copy to the clipboard"
+        .Stay
+    }
+}
+
+priv fn launch_row(mut l: State, row: Row, mode: EnterMode) -> Outcome
+    needs { heimdall_blood.win_apps.WinApps }
+{
+    if row.payload.len() == 0u64 { return .Stay }
+    let ok = match mode {
+        .Admin => heimdall_blood.win_apps.launch_admin(row.payload),
+        .Reveal => heimdall_blood.win_apps.reveal(row.payload)
+            || heimdall_blood.win_apps.launch(row.payload),
+        .Properties => heimdall_blood.win_apps.launch(row.payload),
+        .Open => heimdall_blood.win_apps.launch(row.payload),
+    }
+    if ok { .Hide } else { l.status = "Could not open: ${row.title}"; .Stay }
+}
+
+priv fn on_key(mut l: State, key: heimdall_blood.win_window.KeyEvent) -> Outcome
+    needs {
+        heimdall_blood.win_apps.WinApps,
+        heimdall_blood.win_sys.WinSys,
+        std.sys.Fs,
+    }
+{
+    let ctrl = key.mods & heimdall_blood.win_window.MOD_CONTROL != 0u32
+    let shift = key.mods & heimdall_blood.win_window.MOD_SHIFT != 0u32
+    let alt = key.mods & heimdall_blood.win_window.MOD_ALT != 0u32
+    let code = key.code
+    if code == VK_ESCAPE { return .Hide }
+    if code == VK_RETURN {
+        let mode: EnterMode = if ctrl && shift {
+            .Admin
+        } else if ctrl {
+            .Reveal
+        } else if alt {
+            .Properties
+        } else {
+            .Open
+        }
+        return activate(mut l, mode)
+    }
+    if code == VK_BACK {
+        if ctrl { delete_word(mut l.query) } else { pop_char(mut l.query) }
+        l.status = ""
+        return .Refresh
+    }
+    if code == VK_UP || (ctrl && code == VK_K) { move_selection(mut l, -1i64); return .Stay }
+    if code == VK_DOWN || (ctrl && code == VK_J) { move_selection(mut l, 1i64); return .Stay }
+    if code == VK_PRIOR { move_selection(mut l, 0i64 - VISIBLE.to_i64()); return .Stay }
+    if code == VK_NEXT { move_selection(mut l, VISIBLE.to_i64()); return .Stay }
+    // Bare Home is the global toggle now; Ctrl+Home jumps to the top.
+    if code == VK_HOME && ctrl { move_selection(mut l, -1000000i64); return .Stay }
+    if code == VK_END { move_selection(mut l, 1000000i64); return .Stay }
+    if code == VK_SPACE && shift {
+        // Shift+Space is preview in the original; eat the space it types.
+        l.suppress_space = true
+        l.status = "Preview is not wired yet"
+        return .Stay
+    }
+    if code == VK_TAB {
+        l.status = "Path completion is not wired yet"
+        return .Stay
+    }
+    if ctrl && code == VK_A {
+        l.query = ""
+        l.status = ""
+        return .Refresh
+    }
+    if ctrl && code == VK_C {
+        if l.rows.len() > 0u64 {
+            let row = l.rows[l.selected].clone()
+            let text = if row.payload.len() > 0u64 { row.payload } else { row.title }
+            l.status = if heimdall_blood.win_apps.copy_text(text) {
+                "Copied"
+            } else {
+                "Could not copy to the clipboard"
+            }
+        }
+        return .Stay
+    }
+    if ctrl && code == VK_X {
+        let _ = heimdall_blood.win_apps.copy_text(l.query)
+        l.query = ""
+        return .Refresh
+    }
+    if ctrl && code == VK_V {
+        l.status = "Paste is not wired yet (no clipboard read API)"
+        return .Stay
+    }
+    if code == VK_DELETE { return .Stay }
+    .Stay
+}
+
+// ---- indexing -----------------------------------------------------------------
+
+// Index source: the running indexer service over the pipe when it
+// answers (index stays in the service, launcher stays light --
+// the original design); otherwise a synchronous local index, MFT
+// per drive where allowed, walk otherwise, compacted + heap-trimmed
+// so push-growth slack does not stay resident.
+priv fn build_index(mut l: State) needs { heimdall_blood.win_index.WinIndex } {
+    if !l.pipe_failed {
+        match heimdall_blood.win_index.pipe_status() {
+            .Some(st) => {
+                if st.1 > 0u64 {
+                    l.pipe_mode = true
+                    l.drive_count = st.0.to_u64()
+                    l.mft_count = if st.2 { st.0.to_u64() } else { 0u64 }
+                    l.live_entries = st.1
+                    let empty: Vec<heimdall_blood.index.Volume> = []
+                    l.volumes = empty
+                    let _ = std.mem.trim_heap()
+                    return
+                }
+            },
+            .None => {},
+        }
+    }
+    l.pipe_mode = false
+    let drives = heimdall_blood.win_index.list_drives()
+    l.drive_count = drives.len()
+    l.mft_count = 0u64
+    let volumes: Vec<heimdall_blood.index.Volume> = []
+    for drive in drives {
+        let v = heimdall_blood.index.Volume.new(drive, 5u32)
+        if heimdall_blood.win_index.mft_index(drive, mut v) {
+            l.mft_count += 1u64
+        } else {
+            heimdall_blood.win_index.walk_index(drive, mut v)
+        }
+        v.compact()
+        volumes.push(move v)
+    }
+    l.volumes = volumes
+    l.live_entries = 0u64
+    for v in l.volumes { l.live_entries += v.live.to_u64() }
+    let _ = std.mem.trim_heap()
+}
+
+// ---- rendering ------------------------------------------------------------------
+
+priv fn scaled(dpi: u32, v: i32) -> i32 {
+    let d = if dpi == 0u32 { 96u32 } else { dpi }
+    v * d.to_i32() / 96i32
+}
+
+priv fn rgb(r: u32, g: u32, b: u32) -> u32 {
+    heimdall_blood.win_window.rgb(r, g, b)
+}
+
+priv fn font_px(dpi: u32, milli_dip: i32) -> i32 {
+    let d = if dpi == 0u32 { 96u32 } else { dpi }
+    milli_dip * d.to_i32() / 96000i32
+}
+
+// Blend a spec alpha colour over the solid panel colour (text colours
+// are alpha over glass in the original; GDI text needs a solid).
+priv fn blend_over(fg: u32, bg: u32, alpha_milli: i32) -> u32 {
+    let r = (fg & 255u32).to_i32()
+    let g = ((fg >> 8u32) & 255u32).to_i32()
+    let b = ((fg >> 16u32) & 255u32).to_i32()
+    let br = (bg & 255u32).to_i32()
+    let bg2 = ((bg >> 8u32) & 255u32).to_i32()
+    let bb = ((bg >> 16u32) & 255u32).to_i32()
+    rgb(
+        (br + (r - br) * alpha_milli / 1000i32).to_u32(),
+        (bg2 + (g - bg2) * alpha_milli / 1000i32).to_u32(),
+        (bb + (b - bb) * alpha_milli / 1000i32).to_u32(),
+    )
+}
+
+priv fn panel_height_dip(l: State) -> i32 {
+    let n = if l.rows.len() < VISIBLE { l.rows.len() } else { VISIBLE }
+    if n == 0u64 { HEADER_H } else { HEADER_H + PAD * 2i32 + ROW_H * n.to_i32() }
+}
+
+priv fn kind_display(row: Row) -> str {
+    match row.kind {
+        .App => if row.payload.starts_with("ms-settings:") { "Settings" } else { "Application" },
+        .File => if row.label == "folder" { "Folder" } else { "File" },
+        .Window => "Window",
+        .Source => match row.action {
+            .Setting => "Settings",
+            .Web => "Web",
+            .System => "System",
+            .Heimdall => "Heart",
+            .Note => "Note",
+            .Calc => "Calculator",
+            .Base64 => "Base64",
+            .Help => "Tip",
+        },
+    }
+}
+
+priv fn verb_display(row: Row) -> str {
+    match row.kind {
+        .App => "Launch",
+        .File => "Open",
+        .Window => "Switch",
+        .Source => match row.action {
+            .Setting => "Change",
+            .Web => "Search",
+            .System => "Run",
+            .Heimdall => "Use",
+            .Note => "Copy",
+            .Calc => "Copy",
+            .Base64 => "Copy",
+            .Help => "Use",
+        },
+    }
+}
+
+priv fn row_glyph(row: Row) -> str {
+    match row.kind {
+        .Window => "\u{E737}",
+        .App => if row.payload.starts_with("ms-settings:") { "\u{E713}" } else { "\u{E71D}" },
+        .File => if row.label == "folder" { "\u{E8B7}" } else { "\u{E7C3}" },
+        .Source => match row.action {
+            .Setting => "\u{E713}",
+            .Web => "\u{E774}",
+            .System => "\u{E7E8}",
+            .Heimdall => "\u{E80F}",
+            .Note => "\u{E70B}",
+            .Calc => "\u{E8EF}",
+            .Base64 => "\u{E943}",
+            .Help => "\u{E82F}",
+        },
+    }
+}
+
+// Real shell icon for a row, cached by path (apps/files) or extension.
+// 0 = draw the glyph instead (packaged apps, settings, sources).
+priv fn row_icon(mut l: State, row: Row) -> u64
+    needs { heimdall_blood.win_apps.WinApps }
+{
+    let key = ""
+    let by_ext = false
+    let is_dir = false
+    match row.kind {
+        .App => {
+            if row.payload.contains(":\\") || row.payload.starts_with("\\\\") {
+                key = row.payload.clone()
+            } else if !row.payload.starts_with("ms-settings:") {
+                // Packaged app: generic executable icon beats a glyph.
+                key = "ext:exe"
+                by_ext = true
+            }
+        },
+        .File => {
+            if row.label == "folder" {
+                key = "ext:folder"
+                by_ext = true
+                is_dir = true
+            } else if row.payload.contains(":\\") {
+                // Per-path icon only for executables/shortcuts (own icon);
+                // everything else shares the extension icon.
+                let lower = heimdall_blood.query.fold(row.title)
+                let lower_text = std.bytes.Bytes.from_vec(move lower).to_str() ?? ""
+                if lower_text.ends_with(".exe") || lower_text.ends_with(".lnk") || lower_text.ends_with(".ico") {
+                    key = row.payload.clone()
+                } else {
+                    key = "ext:${row.label}"
+                    by_ext = true
+                }
+            }
+        },
+        _ => {},
+    }
+    if key.len() == 0u64 { return 0u64 }
+    let i: u64 = 0u64
+    while i < l.icon_keys.len() {
+        if l.icon_keys[i] == key { return l.icon_handles[i] }
+        i += 1u64
+    }
+    if l.defer_icons { return 0u64 }
+    let handle = if by_ext {
+        let ext = if is_dir { "" } else if key == "ext:exe" { "exe" } else { row.label }
+        heimdall_blood.win_apps.icon_handle_ext(ext, is_dir)
+    } else {
+        heimdall_blood.win_apps.icon_handle(key)
+    }
+    if l.icon_keys.len() < 192u64 {
+        l.icon_keys.push(key)
+        l.icon_handles.push(handle)
+    }
+    handle
+}
+
+priv fn clip_width(mut w: heimdall_blood.win_window.Window, text: str, max_w: i32)
+    -> str
+    needs { heimdall_blood.win_window.WinWindow }
+{
+    if w.measure_text(text).0 <= max_w { return text.clone() }
+    let lo: u64 = 0u64
+    let hi: u64 = text.len()
+    while lo + 1u64 < hi {
+        let mid = text.floor_char_boundary((lo + hi) / 2u64)
+        if mid <= lo { break }
+        if w.measure_text("${text[0u64..mid]}…").0 <= max_w { lo = mid } else { hi = mid }
+    }
+    "${text[0u64..lo]}…"
+}
+
+// First query token's match range in the title (byte offsets), for the
+// original bold match highlight. (.None when no clean match.)
+priv fn match_range(query: str, title: str) -> Option<(u64, u64)> {
+    let q = query.trim()
+    let token = first_word(q)
+    if token.len() == 0u64 || token.len() > title.len() { return .None }
+    let folded_title = heimdall_blood.query.fold(title)
+    let folded_token = heimdall_blood.query.fold(token)
+    let i: u64 = 0u64
+    while i + folded_token.len() <= folded_title.len() {
+        let j: u64 = 0u64
+        let ok = true
+        while j < folded_token.len() {
+            if folded_title[i + j] != folded_token[j] { ok = false; break }
+            j += 1u64
+        }
+        if ok {
+            // Byte range is only safe on char boundaries.
+            if title.floor_char_boundary(i) == i
+                && title.floor_char_boundary(i + token.len()) == i + token.len() {
+                return .Some((i, i + token.len()))
+            }
+            return .None
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn render(mut w: heimdall_blood.win_window.Window, mut l: State)
+    needs {
+        heimdall_blood.win_window.WinWindow,
+        heimdall_blood.win_apps.WinApps,
+        heimdall_blood.win_sys.WinSys,
+        std.sys.Fs,
+    }
+{
+    let dpi = w.dpi
+    let m = scaled(dpi, MARGIN)
+    let panel_w = scaled(dpi, WIDTH)
+    let panel_h = scaled(dpi, panel_height_dip(l))
+    // Spec colours: solid panel approx for alpha blends; glass itself is
+    // the capture-blur composited in begin_glass.
+    let panel = if l.light { rgb(244u32, 244u32, 246u32) } else { rgb(29u32, 31u32, 34u32) }
+    let text = if l.light {
+        blend_over(rgb(13u32, 13u32, 18u32), panel, 920i32)
+    } else {
+        blend_over(rgb(255u32, 255u32, 255u32), panel, 940i32)
+    }
+    let sub = if l.light {
+        blend_over(rgb(0u32, 0u32, 5u32), panel, 540i32)
+    } else {
+        blend_over(rgb(255u32, 255u32, 255u32), panel, 560i32)
+    }
+    let faint = if l.light {
+        blend_over(rgb(0u32, 0u32, 5u32), panel, 380i32)
+    } else {
+        blend_over(rgb(255u32, 255u32, 255u32), panel, 360i32)
+    }
+    let line = if l.light {
+        blend_over(rgb(0u32, 0u32, 0u32), panel, 80i32)
+    } else {
+        blend_over(rgb(255u32, 255u32, 255u32), panel, 90i32)
+    }
+    let hl = if l.light {
+        blend_over(l.accent, rgb(0u32, 0u32, 0u32), 800i32)
+    } else {
+        blend_over(l.accent, rgb(255u32, 255u32, 255u32), 550i32)
+    }
+
+    w.begin_glass(l.light, panel_h, m, scaled(dpi, RADIUS))
+
+    // Search bar: magnifier glyph, query/placeholder, caret, status.
+    w.set_font(font_px(dpi, 20000i32), 400i32, "Segoe Fluent Icons")
+    let glyph = "\u{E721}"
+    let gw = w.measure_text(glyph).0
+    let gh = w.measure_text(glyph).1
+    w.draw_text(
+        m + scaled(dpi, 16i32) + (scaled(dpi, 32i32) - gw) / 2i32,
+        m + (scaled(dpi, HEADER_H) - gh) / 2i32,
+        glyph,
+        faint,
+    )
+    w.set_font(font_px(dpi, 26000i32), 400i32, "Segoe UI Variable Display")
+    let text_x = m + scaled(dpi, 58i32)
+    let query_max = panel_w - scaled(dpi, 58i32) - scaled(dpi, 110i32)
+    let shown_query = clip_width(mut w, l.query, query_max)
+    let qh = w.measure_text("Ag").1
+    let query_y = m + (scaled(dpi, HEADER_H) - qh) / 2i32
+    if l.query.len() == 0u64 {
+        w.draw_text(text_x, query_y, "Spotlight Search", faint)
+    } else {
+        w.draw_text(text_x, query_y, shown_query, text)
+    }
+    if l.caret_on {
+        let query_w = if l.query.len() == 0u64 { 0i32 } else { w.measure_text(shown_query).0 }
+        let caret_w = font_px(dpi, 1500i32)
+        w.draw_rect(
+            text_x + query_w + scaled(dpi, 1i32),
+            m + scaled(dpi, 16i32),
+            if caret_w < 2i32 { 2i32 } else { caret_w },
+            scaled(dpi, 32i32),
+            l.accent,
+        )
+    }
+    let status = if l.status.len() > 0u64 {
+        clip(l.status, 28u64)
+    } else if l.query.len() == 0u64 {
+        "? for tips"
+    } else if l.rows.len() == 0u64 {
+        "No results"
+    } else {
+        ""
+    }
+    if status.len() > 0u64 {
+        w.set_font(font_px(dpi, 13000i32), 400i32, "Segoe UI Variable Small")
+        let sw = w.measure_text(status).0
+        let sh = w.measure_text(status).1
+        w.draw_text(
+            m + panel_w - scaled(dpi, 18i32) - sw,
+            m + (scaled(dpi, HEADER_H) - sh) / 2i32,
+            status,
+            faint,
+        )
+    }
+
+    if l.rows.len() > 0u64 {
+        // Divider inset 16 at bar bottom.
+        w.draw_line(
+            m + scaled(dpi, 20i32),
+            m + scaled(dpi, HEADER_H),
+            m + panel_w - scaled(dpi, 20i32),
+            m + scaled(dpi, HEADER_H),
+            line,
+        )
+        let list_top = m + scaled(dpi, HEADER_H + PAD)
+        // Selection droplet (glides via sel_x spring, in DIPs).
+        let sel_y = list_top + font_px(dpi, (l.sel_x * 1000.0).to_i32())
+        w.draw_droplet(
+            m + scaled(dpi, 8i32),
+            sel_y,
+            panel_w - scaled(dpi, 16i32),
+            scaled(dpi, ROW_H),
+            scaled(dpi, 14i32),
+            l.light,
+            l.accent,
+        )
+        let shown: u64 = 0u64
+        while shown < VISIBLE && l.scroll + shown < l.rows.len() {
+            let idx = l.scroll + shown
+            let row = l.rows[idx].clone()
+            let y = list_top + scaled(dpi, ROW_H) * shown.to_i32()
+            let is_selected = idx == l.selected
+            // Icon 30 at x+20, or glyph centred in the same box.
+            let icon = row_icon(mut l, row)
+            if icon != 0u64 {
+                w.draw_icon(
+                    icon,
+                    m + scaled(dpi, 16i32),
+                    y + scaled(dpi, 12i32),
+                    scaled(dpi, 32i32),
+                )
+            } else {
+                w.set_font(font_px(dpi, 20000i32), 400i32, "Segoe Fluent Icons")
+                let g = row_glyph(row)
+                let gw2 = w.measure_text(g).0
+                let gh2 = w.measure_text(g).1
+                w.draw_text(
+                    m + scaled(dpi, 16i32) + (scaled(dpi, 32i32) - gw2) / 2i32,
+                    y + (scaled(dpi, ROW_H) - gh2) / 2i32,
+                    g,
+                    if is_selected { text } else { sub },
+                )
+            }
+            // Title x+64 (bold match highlight), subtitle below.
+            let title_x = m + scaled(dpi, 60i32)
+            let title_max = panel_w - scaled(dpi, 60i32) - scaled(dpi, 18i32) - scaled(dpi, 120i32)
+            let subtitle = if row.subtitle.contains("!") || row.subtitle.starts_with("ms-settings:")
+                || row.subtitle.starts_with("shell:") {
+                ""
+            } else {
+                row.subtitle.clone()
+            }
+            w.set_font(font_px(dpi, 17000i32), 400i32, "Segoe UI Variable Text")
+            let title = clip_width(mut w, row.title, title_max)
+            let th = w.measure_text("Ag").1
+            let title_y = if subtitle.len() > 0u64 {
+                y + scaled(dpi, 7i32) + (scaled(dpi, 24i32) - th) / 2i32
+            } else {
+                y + (scaled(dpi, ROW_H) - th) / 2i32
+            }
+            let row_text = if is_selected { rgb(255u32, 255u32, 255u32) } else { text }
+            let row_sub = if is_selected {
+                blend_over(rgb(255u32, 255u32, 255u32), l.accent, 750i32)
+            } else { sub }
+            match match_range(l.query, title) {
+                .Some(range) => {
+                    let base = if is_selected { row_text } else { blend_over(text, panel, 800i32) }
+                    let pre = title[0u64..range.0].clone()
+                    let mid = title[range.0..range.1].clone()
+                    let post = title[range.1..title.len()].clone()
+                    let xcur = title_x
+                    if pre.len() > 0u64 {
+                        w.draw_text(xcur, title_y, pre, base)
+                        xcur += w.measure_text(pre).0
+                    }
+                    w.set_font(font_px(dpi, 17000i32), 700i32, "Segoe UI Variable Text")
+                    w.draw_text(xcur, title_y, mid, if is_selected { row_text } else { hl })
+                    xcur += w.measure_text(mid).0
+                    w.set_font(font_px(dpi, 17000i32), 400i32, "Segoe UI Variable Text")
+                    if post.len() > 0u64 { w.draw_text(xcur, title_y, post, base) }
+                },
+                .None => w.draw_text(title_x, title_y, title, row_text),
+            }
+            if subtitle.len() > 0u64 {
+                w.set_font(font_px(dpi, 13000i32), 400i32, "Segoe UI Variable Small")
+                let sub_text = clip_width(mut w, subtitle, title_max)
+                let sh2 = w.measure_text("Ag").1
+                w.draw_text(
+                    title_x,
+                    y + scaled(dpi, 31i32) + (scaled(dpi, 20i32) - sh2) / 2i32,
+                    sub_text,
+                    row_sub,
+                )
+            }
+            // Right hint: selected "<verb>  ↵" in sub, else kind in faint.
+            w.set_font(font_px(dpi, 13000i32), 400i32, "Segoe UI Variable Small")
+            if is_selected {
+                let verb = "${verb_display(row)}  "
+                let vw = w.measure_text(verb).0
+                let hh = w.measure_text(verb).1
+                w.set_font(font_px(dpi, 13000i32), 400i32, "Segoe Fluent Icons")
+                let ret = "\u{E751}"
+                let rw = w.measure_text(ret).0
+                let rh = w.measure_text(ret).1
+                let hint_x = m + panel_w - scaled(dpi, 18i32) - vw - rw
+                w.set_font(font_px(dpi, 13000i32), 400i32, "Segoe UI Variable Small")
+                w.draw_text(hint_x, y + (scaled(dpi, ROW_H) - hh) / 2i32, verb, row_sub)
+                w.set_font(font_px(dpi, 13000i32), 400i32, "Segoe Fluent Icons")
+                w.draw_text(hint_x + vw, y + (scaled(dpi, ROW_H) - rh) / 2i32, ret, row_sub)
+            } else {
+                let hint = kind_display(row)
+                let hw = w.measure_text(hint).0
+                let hh = w.measure_text(hint).1
+                w.draw_text(
+                    m + panel_w - scaled(dpi, 18i32) - hw,
+                    y + (scaled(dpi, ROW_H) - hh) / 2i32,
+                    hint,
+                    faint,
+                )
+            }
+            shown += 1u64
+        }
+        // Scrollbar: thumb only, w4 radius2 at x = panel right - 9.
+        if l.rows.len() > VISIBLE {
+            let track_y = list_top + scaled(dpi, 4i32)
+            let track_h = scaled(dpi, ROW_H) * VISIBLE.to_i32() - scaled(dpi, 8i32)
+            let thumb_h = std.num.max(
+                scaled(dpi, 24i32),
+                track_h * VISIBLE.to_i32() / l.rows.len().to_i32(),
+            )
+            let max_scroll = (l.rows.len() - VISIBLE).to_i32()
+            let thumb_y = track_y
+                + (track_h - thumb_h) * l.scroll.to_i32()
+                    / (if max_scroll > 0i32 { max_scroll } else { 1i32 })
+            w.draw_rounded_rect(
+                m + panel_w - scaled(dpi, 9i32),
+                thumb_y,
+                scaled(dpi, 4i32),
+                thumb_h,
+                scaled(dpi, 2i32),
+                faint,
+                faint,
+            )
+        }
+    }
+    w.present_anim(
+        (l.op_x * 1000.0).to_i32(),
+        (l.zoom_x * 1000.0).to_i32(),
+        m + panel_w / 2i32,
+        m,
+    )
+}
+
+// Advance open/selection springs (original stiffness/damping). Returns
+// true while still animating (caller keeps a 16 ms cadence).
+priv fn advance_anim(mut l: State) -> bool
+    needs { heimdall_blood.win_window.WinWindow }
+{
+    let now = heimdall_blood.win_window.tick_ms()
+    let dt_ms = if l.anim_last == 0u64 { 16u64 } else { now - l.anim_last }
+    l.anim_last = now
+    let dt = dt_ms.to_f64() / 1000.0
+    if dt > 0.12 { dt = 0.12 }
+    if dt <= 0.0 { dt = 0.001 }
+    // Substeps <= 1/240 s, semi-implicit Euler (original integrator).
+    let steps: u64 = 24u64
+    let h = dt / steps.to_f64()
+    let sel_target = (l.selected - l.scroll).to_f64() * 56.0
+    if sel_target - l.sel_x > 100.0 || l.sel_x - sel_target > 100.0 {
+        l.sel_x = sel_target
+        l.sel_v = 0.0
+    }
+    let i: u64 = 0u64
+    while i < steps {
+        // opacity k=320 zeta=1; zoom k=340 zeta=0.70; sel k=560 zeta=0.80
+        l.op_v += (320.0 * (1.0 - l.op_x) - 2.0 * 17.888 * l.op_v) * h
+        l.op_x += l.op_v * h
+        l.zoom_v += (340.0 * (1.0 - l.zoom_x) - 2.0 * 0.70 * 18.439 * l.zoom_v) * h
+        l.zoom_x += l.zoom_v * h
+        l.sel_v += (560.0 * (sel_target - l.sel_x) - 2.0 * 0.80 * 23.664 * l.sel_v) * h
+        l.sel_x += l.sel_v * h
+        i += 1u64
+    }
+    if l.op_x > 1.0 { l.op_x = 1.0 }
+    if l.op_x < 0.0 { l.op_x = 0.0 }
+    let op_done = (1.0 - l.op_x) < 0.002 && l.op_v < 0.02 && l.op_v > 0.0 - 0.02
+    let zoom_done = (1.0 - l.zoom_x) < 0.0005 && (l.zoom_x - 1.0) < 0.0005
+        && l.zoom_v < 0.005 && l.zoom_v > 0.0 - 0.005
+    let sel_done = (sel_target - l.sel_x) < 0.05 && (l.sel_x - sel_target) < 0.05
+        && l.sel_v < 1.0 && l.sel_v > 0.0 - 1.0
+    if op_done { l.op_x = 1.0; l.op_v = 0.0 }
+    if zoom_done { l.zoom_x = 1.0; l.zoom_v = 0.0 }
+    if sel_done { l.sel_x = sel_target; l.sel_v = 0.0 }
+    !(op_done && zoom_done && sel_done)
+}
+
+// Caret blink: erase/redraw only the caret strip from the cached glass
+// frame and present; never repaint the whole panel for a blink.
+priv fn draw_caret_only(mut w: heimdall_blood.win_window.Window, mut l: State)
+    needs { heimdall_blood.win_window.WinWindow, heimdall_blood.win_apps.WinApps }
+{
+    let dpi = w.dpi
+    let m = scaled(dpi, MARGIN)
+    let panel_w = scaled(dpi, WIDTH)
+    w.set_font(font_px(dpi, 26000i32), 400i32, "Segoe UI Variable Display")
+    let text_x = m + scaled(dpi, 58i32)
+    let query_max = panel_w - scaled(dpi, 58i32) - scaled(dpi, 110i32)
+    let shown_query = clip_width(mut w, l.query, query_max)
+    let query_w = if l.query.len() == 0u64 { 0i32 } else { w.measure_text(shown_query).0 }
+    let caret_w = font_px(dpi, 1500i32)
+    let cw = if caret_w < 2i32 { 2i32 } else { caret_w }
+    let cx = text_x + query_w + scaled(dpi, 1i32)
+    let cy = m + scaled(dpi, 18i32)
+    let ch = scaled(dpi, 24i32)
+    w.restore_rect(cx - 1i32, cy, cw + 2i32, ch)
+    if l.caret_on { w.draw_rect(cx, cy, cw, ch, l.accent) }
+    w.present_anim(1000i32, 1000i32, m + panel_w / 2i32, m)
+}
+
+priv fn show_window(mut w: heimdall_blood.win_window.Window, mut l: State)
+    needs {
+        heimdall_blood.win_window.WinWindow,
+        heimdall_blood.win_apps.WinApps,
+        heimdall_blood.win_index.WinIndex,
+        heimdall_blood.win_sys.WinSys,
+        std.sys.Fs,
+    }
+{
+    let t0 = heimdall_blood.win_window.tick_ms()
+    if l.visible {
+        w.hide()
+        // Let DWM drop the old layered surface before capturing, or the
+        // capture contains our own panel (the "two stacked" ghost).
+        heimdall_blood.win_window.sleep_ms(60u32)
+    }
+    w.center_on_cursor_monitor()
+    refresh_now(mut l)
+    let t_refresh = heimdall_blood.win_window.tick_ms()
+    l.light = heimdall_blood.win_sys.apps_use_light_theme()
+    w.capture_glass(l.light)
+    let t_capture = heimdall_blood.win_window.tick_ms()
+    l.visible = true
+    l.defer_icons = true
+    l.caret_on = true
+    w.set_timer(1u64, heimdall_blood.win_window.caret_blink_ms())
+    l.focused = false
+    l.op_x = 0.72
+    l.op_v = 0.0
+    l.zoom_x = 0.992
+    l.zoom_v = 0.0
+    l.sel_x = (l.selected - l.scroll).to_f64() * 56.0
+    l.sel_v = 0.0
+    l.anim_last = 0u64
+    // Render+present BEFORE showing: showing first displayed the stale
+    // previous frame, then the new one (double/flicker), and the slow
+    // first render made focus-lost age expire and hide us again.
+    render(mut w, mut l)
+    w.show()
+    l.shown_at = heimdall_blood.win_window.tick_ms()
+    l.last_toggle = l.shown_at
+    log_line("show visible=${w.is_visible()} foreground=${w.is_foreground()} gpu=${w.gpu_state}/${w.gpu_fail} swap=${w.gpu_swap != 0u64} layered=${w.layered} frame=${w.gpu_frame_ms} size=${w.width}x${w.height} ms=${l.shown_at - t0} refresh=${t_refresh - t0} capture=${t_capture - t_refresh} render=${l.shown_at - t_capture}")
+}
+
+priv fn hide_window(mut w: heimdall_blood.win_window.Window, mut l: State)
+    needs {
+        heimdall_blood.win_window.WinWindow,
+        heimdall_blood.win_sys.WinSys,
+        std.sys.Fs,
+    }
+{
+    l.visible = false
+    l.focused = false
+    l.last_toggle = heimdall_blood.win_window.tick_ms()
+    w.hide()
+    w.free_glass()
+    let _ = std.mem.trim_heap()
+    heimdall_blood.win_window.trim_working_set()
+    log_line("hide")
+}
+
+// Row index under a client-area y, or .None outside the list.
+priv fn inside_panel(l: State, dpi: u32, x: i32, y: i32) -> bool {
+    let m = scaled(dpi, MARGIN)
+    x >= m && x < m + scaled(dpi, WIDTH)
+        && y >= m && y < m + scaled(dpi, panel_height_dip(l))
+}
+
+priv fn row_at(l: State, dpi: u32, y: i32) -> Option<u64> {
+    let top = scaled(dpi, MARGIN + HEADER_H + PAD)
+    let row_h = scaled(dpi, ROW_H)
+    if y < top || row_h <= 0i32 { return .None }
+    let slot = ((y - top) / row_h).to_u64()
+    if slot >= VISIBLE { return .None }
+    let idx = l.scroll + slot
+    if idx >= l.rows.len() { .None } else { .Some(idx) }
+}
+
+// ---- bench / selftest -----------------------------------------------------------
+
+priv fn bench(args: Vec<str>) -> u8
+    needs {
+        std.sys.Stdio,
+        heimdall_blood.win_apps.WinApps,
+        heimdall_blood.win_index.WinIndex,
+    }
+{
+    let l = State {}
+    l.apps = heimdall_blood.win_apps.list_apps()
+    print_line("apps=${l.apps.len()}\n")
+    match heimdall_blood.win_index.pipe_status() {
+        .Some(st) => print_line("pipe volumes=${st.0} entries=${st.1} ntfs=${st.2}\n"),
+        .None => print_line("pipe none\n"),
+    }
+    let drives = heimdall_blood.win_index.list_drives()
+    print_line("drives=${drives.len()}\n")
+    let volumes: Vec<heimdall_blood.index.Volume> = []
+    let memory: u64 = 0u64
+    for drive in drives {
+        let v = heimdall_blood.index.Volume.new(drive, 5u32)
+        let mft = heimdall_blood.win_index.mft_index(drive, mut v)
+        if !mft { heimdall_blood.win_index.walk_index(drive, mut v) }
+        print_line(
+            "drive=$drive mft=$mft entries=${v.entries.len()} live=${v.live} memory_bytes=${v.memory_bytes()}\n",
+        )
+        memory += v.memory_bytes()
+        volumes.push(move v)
+    }
+    l.volumes = volumes
+    l.live_entries = 0u64
+    for v in l.volumes { l.live_entries += v.live.to_u64() }
+    print_line("live_entries=${l.live_entries} memory_bytes=$memory\n")
+    print_line("windows=${heimdall_blood.win_apps.list_windows().len()}\n")
+
+    let samples: Vec<str> = [
+        "chr", "report", "report ext:pdf", "bluetooth", "2^10 * 3",
+        "b64 hello", ">", "settings",
+    ]
+    let custom = bench_query(args)
+    let queries: Vec<str> = if custom.len() > 0u64 { [custom] } else { samples }
+    for sample in queries {
+        l.query = sample.clone()
+        refresh_now(mut l)
+        let top = if l.rows.len() > 0u64 { l.rows[0u64].title.clone() } else { "" }
+        print_line("query=\"$sample\" results=${l.rows.len()} top=\"$top\"\n")
+    }
+    0u8
+}
+
+priv fn bench_query(args: Vec<str>) -> str {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if (args[i] == "bench" || args[i] == "--bench") && i + 1u64 < args.len() {
+            return args[i + 1u64].clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+priv fn synthetic_state() -> State {
+    let l = State {
+        apps: [
+            heimdall_blood.win_apps.AppEntry {
+                name: "Google Chrome",
+                aumid_or_path: "C:\\Program Files\\Google\\Chrome\\chrome.exe",
+                kind: .Desktop,
+            },
+            heimdall_blood.win_apps.AppEntry {
+                name: "Visual Studio Code",
+                aumid_or_path: "C:\\Users\\Ethan\\AppData\\Local\\Programs\\Code.exe",
+                kind: .Desktop,
+            },
+            heimdall_blood.win_apps.AppEntry {
+                name: "Calculator",
+                aumid_or_path: "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+                kind: .Packaged,
+            },
+        ],
+    }
+    let v = heimdall_blood.index.Volume.new("C:\\", 5u32)
+    v.push(10u32, 5u32, "Users", heimdall_blood.index.DIR)
+    v.push(11u32, 10u32, "Ethan", heimdall_blood.index.DIR)
+    v.push(12u32, 11u32, "report.pdf", 0u16)
+    v.push(13u32, 11u32, "notes.txt", 0u16)
+    v.push(14u32, 11u32, "bluetooth-notes.md", 0u16)
+    l.volumes.push(move v)
+    l.live_entries = 5u64
+    l.drive_count = 1u64
+    l
+}
+
+priv fn refresh_synthetic(mut l: State) {
+    let q = l.query.trim()
+    if q.starts_with(">") {
+        let windows: Vec<heimdall_blood.win_apps.WinEntry> = [
+            heimdall_blood.win_apps.WinEntry {
+                hwnd: 42u64,
+                title: "Google Chrome - News",
+                exe: "chrome.exe",
+            },
+            heimdall_blood.win_apps.WinEntry {
+                hwnd: 43u64,
+                title: "notes.txt - Notepad",
+                exe: "notepad.exe",
+            },
+        ]
+        let no_sources: Vec<heimdall_blood.sources.Row> = []
+        let no_hits: Vec<heimdall_blood.proto.Hit> = []
+        refresh(mut l, no_sources, windows, no_hits)
+    } else {
+        let no_windows: Vec<heimdall_blood.win_apps.WinEntry> = []
+        let no_hits: Vec<heimdall_blood.proto.Hit> = []
+        refresh(mut l, heimdall_blood.sources.match_sources(l.query), no_windows, no_hits)
+    }
+}
+
+priv fn has_payload(l: State, payload: str) -> bool {
+    for row in l.rows {
+        if row.payload == payload { return true }
+    }
+    false
+}
+
+priv fn selftest() -> u8 needs { std.sys.Stdio } {
+    let passed: u64 = 0u64
+    let total: u64 = 0u64
+    let l = synthetic_state()
+    print_line("selftest apps=${l.apps.len()} volumes=${l.volumes.len()} live_entries=${l.live_entries}\n")
+
+    total += 1u64
+    l.query = "2^10 * 3"
+    refresh_synthetic(mut l)
+    if l.rows.len() > 0u64 && l.rows[0u64].payload == "3072" { passed += 1u64 }
+
+    total += 1u64
+    l.query = "b64 hello"
+    refresh_synthetic(mut l)
+    if l.rows.len() == 1u64 && l.rows[0u64].payload == "aGVsbG8=" { passed += 1u64 }
+
+    total += 1u64
+    l.query = "b64d aGVsbG8="
+    refresh_synthetic(mut l)
+    if l.rows.len() == 1u64 && l.rows[0u64].payload == "hello" { passed += 1u64 }
+
+    total += 1u64
+    l.query = "chr"
+    refresh_synthetic(mut l)
+    if l.rows.len() > 0u64 && l.rows[0u64].title == "Google Chrome" { passed += 1u64 }
+
+    total += 1u64
+    l.query = "vsc"
+    refresh_synthetic(mut l)
+    if has_payload(l, "C:\\Users\\Ethan\\AppData\\Local\\Programs\\Code.exe") { passed += 1u64 }
+
+    total += 1u64
+    l.query = "report ext:pdf"
+    refresh_synthetic(mut l)
+    if has_payload(l, "C:\\Users\\Ethan\\report.pdf")
+        && !has_payload(l, "C:\\Users\\Ethan\\notes.txt") { passed += 1u64 }
+
+    total += 1u64
+    l.query = "bluetooth"
+    refresh_synthetic(mut l)
+    if has_payload(l, "ms-settings:bluetooth") { passed += 1u64 }
+
+    total += 1u64
+    l.query = ">chr"
+    refresh_synthetic(mut l)
+    if l.rows.len() == 1u64 && l.rows[0u64].hwnd == 42u64 { passed += 1u64 }
+
+    total += 1u64
+    l.query = "g heimdall"
+    refresh_synthetic(mut l)
+    if l.rows.len() == 1u64 && l.rows[0u64].kind == .Source { passed += 1u64 }
+
+    total += 1u64
+    l.query = ""
+    refresh_synthetic(mut l)
+    if l.rows.len() == 3u64 && l.rows[0u64].kind == .App { passed += 1u64 }
+
+    total += 1u64
+    move_selection(mut l, 99i64)
+    let at_end = l.selected == l.rows.len() - 1u64
+    move_selection(mut l, -99i64)
+    if at_end && l.selected == 0u64 { passed += 1u64 }
+
+    total += 1u64
+    let edited = "cafe\u{301}"
+    pop_char(mut edited)
+    delete_word(mut edited)
+    if edited.len() == 0u64 { passed += 1u64 }
+
+    total += 1u64
+    if ext_label("report.Pdf", false) == "PDF"
+        && ext_label("setup.exe", false) == "EXE"
+        && ext_label("archive.tar.gz", false) == "GZ"
+        && ext_label("noext", false) == "file"
+        && ext_label("folder.name", true) == "folder" { passed += 1u64 }
+
+    total += 1u64
+    let home_ok = match parse_hotkey("Home") {
+        .Some(b) => b.0 == .SingleKey && b.1 == 0u32 && b.2 == VK_HOME,
+        .None => false,
+    }
+    let f5_ok = match parse_hotkey("F5") {
+        .Some(b) => b.0 == .SingleKey && b.2 == 0x74u32,
+        .None => false,
+    }
+    let combo_ok = match parse_hotkey("Alt+Space") {
+        .Some(b) => b.0 == .Combo && b.2 == VK_SPACE,
+        .None => false,
+    }
+    if home_ok && f5_ok && combo_ok && parse_hotkey("boguskey").is_none() {
+        passed += 1u64
+    }
+
+    total += 1u64
+    if wheel_rows(-120i32) == 3i64 && wheel_rows(120i32) == -3i64
+        && wheel_rows(-360i32) == 9i64 && wheel_rows(0i32) == 0i64 {
+        passed += 1u64
+    }
+
+    print_line("selftest passed=$passed total=$total\n")
+    if passed == total { 0u8 } else { 1u8 }
+}
+
+// ---- hotkey config --------------------------------------------------------------
+//
+// The toggle key lives in heart.toml beside the exe:
+//   hotkey = "Home"
+// Single keys are supported ("Home", "F5", "End", ...), combos too
+// ("Alt+Space", "Ctrl+Shift+K"), plus "Win" and "Double Ctrl" hook
+// gestures. The owner's key is Home, fixed: ensure_home_config()
+// writes it on every start if the file/line is missing or different,
+// so restarts and reinstalls never change it.
+
+priv fn key_code(name: str) -> u32 {
+    // name is ASCII-folded already.
+    if name.len() == 1u64 {
+        let c = name.byte(0u64)
+        if c >= 97u8 && c <= 122u8 { return (c - 32u8).to_u32() }
+        if c >= 48u8 && c <= 57u8 { return c.to_u32() }
+        return 0u32
+    }
+    if name.starts_with("f") && name.len() <= 3u64 {
+        let n: u32 = 0u32
+        let i: u64 = 1u64
+        while i < name.len() {
+            let c = name.byte(i)
+            if c < 48u8 || c > 57u8 { return 0u32 }
+            n = n * 10u32 + (c - 48u8).to_u32()
+            i += 1u64
+        }
+        if n >= 1u32 && n <= 24u32 { return 0x6Fu32 + n }
+        return 0u32
+    }
+    match name {
+        "home" => 0x24u32,
+        "end" => 0x23u32,
+        "insert" | "ins" => 0x2Du32,
+        "delete" | "del" => 0x2Eu32,
+        "pageup" | "pgup" => 0x21u32,
+        "pagedown" | "pgdn" => 0x22u32,
+        "space" => 0x20u32,
+        "pause" => 0x13u32,
+        "scrolllock" | "scroll" => 0x91u32,
+        "capslock" | "caps" => 0x14u32,
+        "numlock" => 0x90u32,
+        "printscreen" | "prtsc" => 0x2Cu32,
+        "tab" => 0x09u32,
+        "escape" | "esc" => 0x1Bu32,
+        "enter" | "return" => 0x0Du32,
+        "backspace" => 0x08u32,
+        "left" => 0x25u32,
+        "up" => 0x26u32,
+        "right" => 0x27u32,
+        "down" => 0x28u32,
+        _ => 0u32,
+    }
+}
+
+// (mode, mods, vk); .None when unrecognised.
+priv fn parse_hotkey(
+    text: str,
+) -> Option<(heimdall_blood.win_window.HotkeyMode, u32, u32)> {
+    let folded = heimdall_blood.query.fold(text.trim())
+    let lower = std.bytes.Bytes.from_vec(move folded).to_str() ?? ""
+    if lower == "win" || lower == "super" {
+        return .Some((.BareWin, 0u32, 0u32))
+    }
+    if lower == "double ctrl" || lower == "doublectrl" {
+        return .Some((.DoubleCtrl, 0u32, 0u32))
+    }
+    let mods: u32 = 0u32
+    let vk: u32 = 0u32
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= lower.len() {
+        if i == lower.len() || lower.byte(i) == 43u8 {
+            let part = lower[start..i].trim()
+            if part == "alt" {
+                mods = mods | heimdall_blood.win_window.MOD_ALT
+            } else if part == "ctrl" || part == "control" {
+                mods = mods | heimdall_blood.win_window.MOD_CONTROL
+            } else if part == "shift" {
+                mods = mods | heimdall_blood.win_window.MOD_SHIFT
+            } else if part == "win" || part == "super" {
+                mods = mods | heimdall_blood.win_window.MOD_WIN
+            } else if part.len() > 0u64 {
+                vk = key_code(part)
+                if vk == 0u32 { return .None }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if vk == 0u32 { return .None }
+    if mods == 0u32 {
+        .Some((.SingleKey, 0u32, vk))
+    } else {
+        .Some((.Combo, mods, vk))
+    }
+}
+
+priv fn hotkey_config_path() -> Option<str>
+    needs { heimdall_blood.win_sys.WinSys }
+{
+    match heimdall_blood.win_sys.exe_path() {
+        .Some(exe) => .Some("${parent_dir(exe)}\\heart.toml"),
+        .None => .None,
+    }
+}
+
+// Read hotkey = "..." from the config beside the exe, forcing Home:
+// missing file/line or a different value is rewritten to Home so the
+// binding is permanent. Returns the binding to install.
+priv fn ensure_home_config()
+    -> (heimdall_blood.win_window.HotkeyMode, u32, u32)
+    needs { heimdall_blood.win_sys.WinSys, std.sys.Fs }
+{
+    let home: (heimdall_blood.win_window.HotkeyMode, u32, u32) =
+        (.SingleKey, 0u32, VK_HOME)
+    match hotkey_config_path() {
+        .None => home,
+        .Some(path) => {
+            let existing = heimdall_blood.win_sys.read_text_file(path) ?? ""
+            if existing.contains("hotkey = \"Home\"") {
+                home
+            } else {
+                let kept = std.bytes.Bytes.new()
+                for line in existing.split("\n") {
+                    let t = line.trim()
+                    if !t.starts_with("hotkey") && t.len() > 0u64 {
+                        kept.push_str(line)
+                        kept.push_byte(10u8)
+                    }
+                }
+                kept.push_str("# Heart config. Toggle key (single key OK).\n")
+                kept.push_str("hotkey = \"Home\"\n")
+                let text = kept.to_str() ?? "hotkey = \"Home\"\n"
+                let _ = heimdall_blood.win_sys.write_text_file(path, text)
+                home
+            }
+        },
+    }
+}
+
+// Internal toggle test: create the window, install the Home hook, post
+// the exact message the hook posts, verify show then hide. Brief flash.
+priv fn toggle_test() -> u8
+    needs {
+        std.sys.Stdio,
+        std.sys.Fs,
+        heimdall_blood.win_window.WinWindow,
+        heimdall_blood.win_sys.WinSys,
+    }
+{
+    let w = heimdall_blood.win_window.create(400i32, 200i32)
+    if w.hwnd == 0u64 { print_line("toggle-test FAIL no window\n"); return 1u8 }
+    let hook_ok = w.set_hotkey_mode(.SingleKey, 0u32, VK_HOME)
+    w.post_hotkey_test()
+    let got_hotkey = false
+    let tries: u64 = 0u64
+    while tries < 40u64 && !got_hotkey {
+        match w.poll_event() {
+            .Hotkey => got_hotkey = true,
+            _ => heimdall_blood.win_window.sleep_ms(25u32),
+        }
+        tries += 1u64
+    }
+    w.show()
+    heimdall_blood.win_window.sleep_ms(250u32)
+    let shown = w.is_visible()
+    let fg = w.is_foreground()
+    w.hide()
+    heimdall_blood.win_window.sleep_ms(100u32)
+    let hidden = !w.is_visible()
+    log_line("toggle-test hook=$hook_ok hotkey=$got_hotkey shown=$shown foreground=$fg hidden=$hidden")
+    print_line("toggle-test hook=$hook_ok hotkey=$got_hotkey shown=$shown foreground=$fg hidden=$hidden\n")
+    w.destroy()
+    if hook_ok && got_hotkey && shown && hidden { 0u8 } else { 1u8 }
+}
+
+// Hidden visual proof: exercise capture + glass compose + render +
+// icons + animation present without ever showing the window, dump a
+// BMP beside the exe (synthetic backdrop, no screen content).
+priv fn glass_test(force_dark: bool) -> u8
+    needs {
+        std.sys.Stdio,
+        std.sys.Fs,
+        heimdall_blood.win_window.WinWindow,
+        heimdall_blood.win_apps.WinApps,
+        heimdall_blood.win_sys.WinSys,
+    }
+{
+    let height = MARGIN * 2i32 + HEADER_H + PAD * 2i32 + ROW_H * VISIBLE.to_i32()
+    log_line("glass-test start")
+    let w = heimdall_blood.win_window.create(WIDTH + MARGIN * 2i32, height)
+    log_line("glass-test hwnd=${w.hwnd}")
+    if w.hwnd == 0u64 { print_line("glass-test FAIL no window\n"); return 1u8 }
+    w.center_on_cursor_monitor()
+    let l = State {}
+    l.light = if force_dark { false } else { heimdall_blood.win_sys.apps_use_light_theme() }
+    l.accent = heimdall_blood.win_window.rgb(0u32, 122u32, 255u32)
+    // Exercise the real capture path, then render over synthetic art.
+    let gt0 = heimdall_blood.win_window.tick_ms()
+    w.capture_glass(l.light)
+    let gt1 = heimdall_blood.win_window.tick_ms()
+    w.fill_synthetic_backdrop(l.light)
+    let gt2 = heimdall_blood.win_window.tick_ms()
+    l.query = "chr"
+    l.rows = [
+        Row { title: "Google Chrome", subtitle: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", label: "app", kind: .App, payload: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", score: 100i64 },
+        Row { title: "Character Map", subtitle: "C:\\Windows\\System32\\charmap.exe", label: "app", kind: .App, payload: "C:\\Windows\\System32\\charmap.exe", score: 90i64 },
+        Row { title: "chrome-profiles", subtitle: "C:\\Users\\ethan\\AppData\\Local", label: "folder", kind: .File, payload: "C:\\Users\\ethan\\AppData\\Local\\chrome-profiles", score: 80i64 },
+        Row { title: "chromedriver-win64.zip", subtitle: "C:\\Users\\ethan\\Downloads", label: "ZIP", kind: .File, payload: "C:\\Users\\ethan\\Downloads\\chromedriver-win64.zip", score: 70i64 },
+        Row { title: "christmas-2025.png", subtitle: "C:\\Users\\ethan\\Pictures\\Family", label: "PNG", kind: .File, payload: "C:\\Users\\ethan\\Pictures\\Family\\christmas-2025.png", score: 60i64 },
+    ]
+    l.selected = 0u64
+    l.op_x = 0.5
+    l.zoom_x = 0.982
+    render(mut w, mut l)
+    let gt3 = heimdall_blood.win_window.tick_ms()
+    l.op_x = 1.0
+    l.zoom_x = 1.0
+    render(mut w, mut l)
+    let gt4 = heimdall_blood.win_window.tick_ms()
+    log_line("glass-timing capture=${gt1 - gt0} synthetic=${gt2 - gt1} render1=${gt3 - gt2} render2=${gt4 - gt3}\n")
+    let exe = heimdall_blood.win_sys.exe_path() ?? "heart.exe"
+    let bmp = "${parent_dir(exe)}\\heart-glass-test.bmp"
+    let ok = w.dump_bmp(bmp)
+    print_line("glass-test ok=$ok dpi=${w.dpi} size=${w.width}x${w.height} light=${l.light} bmp=$bmp\n")
+    w.destroy()
+    if ok { 0u8 } else { 1u8 }
+}
+
+// Hidden colour proof: solid blue/orange backdrop, CPU glass render,
+// BMP beside exe. Panel must keep the backdrop hue (R/B swap regression).
+priv fn glass_test_solid(r: i32, g: i32, b: i32, name: str, light: bool) -> u8
+    needs {
+        std.sys.Stdio,
+        std.sys.Fs,
+        heimdall_blood.win_window.WinWindow,
+        heimdall_blood.win_apps.WinApps,
+        heimdall_blood.win_sys.WinSys,
+    }
+{
+    let height = MARGIN * 2i32 + HEADER_H + PAD * 2i32 + ROW_H * VISIBLE.to_i32()
+    let w = heimdall_blood.win_window.create(WIDTH + MARGIN * 2i32, height)
+    if w.hwnd == 0u64 { print_line("glass-test-$name FAIL no window\n"); return 1u8 }
+    w.center_on_cursor_monitor()
+    let l = State {}
+    l.light = light
+    l.defer_icons = false
+    l.accent = heimdall_blood.win_window.rgb(0u32, 122u32, 255u32)
+    w.fill_synthetic_solid(r, g, b, light)
+    l.query = "chr"
+    l.rows = [
+        Row { title: "Google Chrome", subtitle: "app", label: "app", kind: .App, payload: "chrome.exe", score: 100i64 },
+        Row { title: "Character Map", subtitle: "app", label: "app", kind: .App, payload: "charmap.exe", score: 90i64 },
+        Row { title: "Calculator", subtitle: "app", label: "app", kind: .App, payload: "calc.exe", score: 80i64 },
+        Row { title: "Notepad", subtitle: "app", label: "app", kind: .App, payload: "notepad.exe", score: 70i64 },
+        Row { title: "Paint", subtitle: "app", label: "app", kind: .App, payload: "mspaint.exe", score: 60i64 },
+    ]
+    l.selected = 0u64
+    l.op_x = 1.0
+    l.zoom_x = 1.0
+    let gt0 = heimdall_blood.win_window.tick_ms()
+    render(mut w, mut l)
+    let gt1 = heimdall_blood.win_window.tick_ms()
+    render(mut w, mut l)
+    let gt2 = heimdall_blood.win_window.tick_ms()
+    let exe = heimdall_blood.win_sys.exe_path() ?? "heart.exe"
+    let bmp = "${parent_dir(exe)}\\heart-glass-$name.bmp"
+    let ok = w.dump_bmp(bmp)
+    print_line("glass-test-$name ok=$ok render1=${gt1 - gt0} render2=${gt2 - gt1} bmp=$bmp\n")
+    log_line("glass-test-$name ok=$ok render1=${gt1 - gt0} render2=${gt2 - gt1}")
+    w.destroy()
+    if ok { 0u8 } else { 1u8 }
+}
+
+// ---- entry point ------------------------------------------------------------------
+
+pub fn run() -> u8
+    needs {
+        std.sys.Stdio,
+        std.sys.Env,
+        std.sys.Fs,
+        heimdall_blood.win_window.WinWindow,
+        heimdall_blood.win_apps.WinApps,
+        heimdall_blood.win_index.WinIndex,
+        heimdall_blood.win_sys.WinSys,
+    }
+{
+    let args = std.os.args()
+    let background = false
+    // GUI-subsystem exe: CLI modes borrow the parent terminal console
+    // (no console window is ever created for the launcher itself).
+    for arg in args {
+        if arg == "selftest" || arg == "--selftest" || arg == "bench" || arg == "--bench"
+            || arg == "pipe-test" || arg == "toggle-test" || arg == "core-bench" || arg == "glass-test" || arg == "glass-test-dark" || arg == "glass-test-blue" || arg == "glass-test-orange" || arg == "glass-test-spotlight" {
+            let _ = heimdall_blood.win_window.attach_parent_console()
+        }
+    }
+    for arg in args {
+        if arg == "selftest" || arg == "--selftest" { return selftest() }
+        if arg == "--background" { background = true }
+        if arg == "toggle-test" { return toggle_test() }
+        if arg == "glass-test" { return glass_test(false) }
+        if arg == "glass-test-dark" { return glass_test(true) }
+        if arg == "glass-test-blue" { return glass_test_solid(1i32, 36i32, 86i32, "blue", false) }
+        if arg == "glass-test-orange" { return glass_test_solid(240i32, 120i32, 20i32, "orange", false) }
+        if arg == "glass-test-spotlight" { return glass_test_solid(70i32, 110i32, 220i32, "spotlight", true) }
+    }
+    for arg in args {
+        if arg == "bench" || arg == "--bench" { return bench(args) }
+    }
+    // pipe-test [query]: no window; exit 0 iff the indexer service
+    // answers status and search with at least one hit.
+    let pi: u64 = 0u64
+    while pi < args.len() {
+        if args[pi] == "pipe-test" {
+            let q = if pi + 1u64 < args.len() { args[pi + 1u64] } else { "report" }
+            match heimdall_blood.win_index.pipe_status() {
+                .Some(st) => print_line("pipe volumes=${st.0} entries=${st.1} ntfs=${st.2}\n"),
+                .None => return 1u8,
+            }
+            match heimdall_blood.win_index.pipe_search(q, PIPE_LIMIT) {
+                .Some(hits) => {
+                    print_line("pipe hits=${hits.len()}\n")
+                    return if hits.len() > 0u64 { 0u8 } else { 1u8 }
+                },
+                .None => return 1u8,
+            }
+        }
+        pi += 1u64
+    }
+
+    // Single instance: a second launch signals the first to show, exits.
+    log_line("start background=$background")
+    let instance_mutex = heimdall_blood.win_window.claim_instance()
+    if instance_mutex == 0u64 { log_line("second instance, signalled first"); return 0u8 }
+
+    let l = State {}
+    l.instance_mutex = instance_mutex
+    l.light = heimdall_blood.win_sys.apps_use_light_theme()
+    l.accent = heimdall_blood.win_window.rgb(0u32, 122u32, 255u32)
+
+    let height = MARGIN * 2i32 + HEADER_H + PAD * 2i32 + ROW_H * VISIBLE.to_i32()
+    let w = heimdall_blood.win_window.create(WIDTH + MARGIN * 2i32, height)
+    if w.hwnd == 0u64 {
+        print_line("heart: could not create the launcher window\n")
+        return 1u8
+    }
+    let _ = w.set_dark(!l.light)
+    let _ = w.set_corners(1u32)
+    let _ = w.set_backdrop(1u32)
+    let binding = ensure_home_config()
+    let hook_ok = w.set_hotkey_mode(binding.0, binding.1, binding.2)
+    log_line("hotkey Home hook_ok=$hook_ok hwnd=${w.hwnd}")
+    if !hook_ok {
+        l.status = "Home hotkey unavailable (hook failed?)"
+    }
+    w.startup_checked = heimdall_blood.win_sys.autostart_enabled()
+    let _ = w.set_tray(true)
+    // Prewarm GPU hidden so first Home press is warm (shader compile
+    // was ~500 ms of first show); layered fallback if GPU unavailable.
+    let pw0 = heimdall_blood.win_window.tick_ms()
+    let pw_ok = w.prewarm_gpu()
+    log_line("prewarm gpu_ok=$pw_ok gpu=${w.gpu_state}/${w.gpu_fail} swap=${w.gpu_swap != 0u64} layered=${w.layered} ms=${heimdall_blood.win_window.tick_ms() - pw0}")
+    w.set_timer(1u64, heimdall_blood.win_window.caret_blink_ms())
+
+    l.apps = heimdall_blood.win_apps.list_apps()
+    if !background {
+        l.status = if l.status.len() > 0u64 { l.status } else { "Indexing..." }
+        show_window(mut w, mut l)
+    }
+    build_index(mut l)
+    if l.status == "Indexing..." { l.status = "" }
+    refresh_now(mut l)
+    if l.visible { render(mut w, mut l) }
+    if !l.visible {
+        let _ = std.mem.trim_heap()
+        heimdall_blood.win_window.trim_working_set()
+    }
+
+    let quit = false
+    while !quit && l.instance_mutex != 0u64 {
+        let event = w.poll_event()
+        let outcome: Outcome = .Stay
+        let dirty = false
+        match event {
+            .None => {
+                if l.visible && l.defer_icons {
+                    l.defer_icons = false
+                    let shown_i: u64 = 0u64
+                    while shown_i < VISIBLE && l.scroll + shown_i < l.rows.len() {
+                        let _ = row_icon(mut l, l.rows[l.scroll + shown_i].clone())
+                        shown_i += 1u64
+                    }
+                    dirty = true
+                    heimdall_blood.win_window.wait_input(8u32)
+                } else if l.visible && advance_anim(mut l) {
+                    dirty = true
+                    heimdall_blood.win_window.wait_input(8u32)
+                } else {
+                    heimdall_blood.win_window.wait_input(50u32)
+                }
+            },
+            .Hotkey => {
+                let now = heimdall_blood.win_window.tick_ms()
+                if now - l.last_toggle < 300u64 {
+                    log_line("hotkey debounced visible=${l.visible}")
+                } else if l.visible {
+                    hide_window(mut w, mut l)
+                } else {
+                    show_window(mut w, mut l)
+                }
+            },
+            .ShowRequested => show_window(mut w, mut l),
+            .Tray(action) => match action {
+                .Open => show_window(mut w, mut l),
+                .Balloon => show_window(mut w, mut l),
+                .Settings => {
+                    l.query = "?"
+                    show_window(mut w, mut l)
+                },
+                .ToggleStartup => {
+                    let _ = w.balloon(
+                        "Heart",
+                        "Start with Windows toggle is not wired yet",
+                    )
+                },
+                .Quit => { log_line("quit tray"); quit = true },
+            },
+            .FocusLost => {
+                // Ignore the inactive-activate that can arrive right
+                // after a hook-triggered show before focus lands;
+                // hiding then made Home look dead.
+                let age = heimdall_blood.win_window.tick_ms() - l.shown_at
+                if l.visible && l.focused && age > 900u64 && !w.is_foreground() {
+                    hide_window(mut w, mut l)
+                } else if l.visible && age <= 900u64 {
+                    log_line("focus-lost ignored focused=${l.focused} age=$age")
+                    w.focus()
+                }
+            },
+            .FocusGained => { l.focused = true },
+            .Close => hide_window(mut w, mut l),
+            .DisplayChanged => hide_window(mut w, mut l),
+            .DpiChanged(_) => {
+                if l.visible { hide_window(mut w, mut l) }
+            },
+            .TaskbarCreated => {
+                let _ = w.set_tray(true)
+            },
+            .Paint => {}, // layered surface already presented
+            .Timer(_) => {
+                if l.visible && l.op_x >= 1.0 {
+                    l.caret_on = !l.caret_on
+                    l.blink_count += 1u64
+                    draw_caret_only(mut w, mut l)
+                } else if l.visible {
+                    l.caret_on = !l.caret_on
+                }
+            },
+            .Key(key) => {
+                if l.visible {
+                    l.caret_on = true
+                    w.set_timer(1u64, heimdall_blood.win_window.caret_blink_ms())
+                    outcome = on_key(mut l, key)
+                    dirty = match outcome { .Stay => false, _ => true }
+                }
+            },
+            .KeyUp(_) => {},
+            .TextInput(text) => {
+                if l.visible {
+                    l.caret_on = true
+                    w.set_timer(1u64, heimdall_blood.win_window.caret_blink_ms())
+                    outcome = on_text(mut l, text)
+                    dirty = true
+                }
+            },
+            .MouseMove(mx, y) => {
+                if l.visible && inside_panel(l, w.dpi, mx, y) {
+                    match row_at(l, w.dpi, y) {
+                        .Some(idx) => {
+                            if idx != l.selected {
+                                l.selected = idx
+                                dirty = true
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            .MouseDown(button, mx, y) => {
+                if l.visible && button == 0u32 && !inside_panel(l, w.dpi, mx, y) {
+                    hide_window(mut w, mut l)
+                } else if l.visible && button == 0u32 {
+                    match row_at(l, w.dpi, y) {
+                        .Some(idx) => {
+                            l.selected = idx
+                            outcome = activate(mut l, .Open)
+                            dirty = true
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            .MouseUp(_, _, _) => {},
+            .Wheel(delta, _, _) => {
+                if l.visible && delta != 0i32 {
+                    move_selection(mut l, wheel_rows(delta))
+                    dirty = true
+                }
+            },
+            .Quit => { log_line("quit event"); quit = true },
+        }
+        match outcome {
+            .Stay => {},
+            .Hide => hide_window(mut w, mut l),
+            .Quit => { log_line("quit outcome"); quit = true },
+            .Refresh => {
+                refresh_now(mut l)
+                dirty = true
+            },
+            .Rebuild => {
+                l.status = "Indexing..."
+                if l.visible { render(mut w, mut l) }
+                build_index(mut l)
+                l.status = ""
+                refresh_now(mut l)
+                dirty = true
+            },
+        }
+        if dirty && l.visible {
+            let _ = advance_anim(mut l)
+            render(mut w, mut l)
+        }
+    }
+
+    let _ = w.set_tray(false)
+    w.destroy()
+    let _ = instance_mutex
+    0u8
+}
+
+// ---- tests (pure merge/edit logic; no FFI) ---------------------------------------
+
+test "launcher ranking: calc, apps, files, settings" {
+    let l = synthetic_state()
+    l.query = "2^10 * 3"
+    refresh_synthetic(mut l)
+    assert l.rows[0u64].payload == "3072"
+    l.query = "chr"
+    refresh_synthetic(mut l)
+    assert l.rows[0u64].title == "Google Chrome"
+    l.query = "report ext:pdf"
+    refresh_synthetic(mut l)
+    assert has_payload(l, "C:\\Users\\Ethan\\report.pdf")
+    assert !has_payload(l, "C:\\Users\\Ethan\\notes.txt")
+    l.query = "bluetooth"
+    refresh_synthetic(mut l)
+    assert has_payload(l, "ms-settings:bluetooth")
+}
+
+test "launcher window mode and exclusive web mode" {
+    let l = synthetic_state()
+    l.query = ">chr"
+    refresh_synthetic(mut l)
+    assert l.rows.len() == 1u64 && l.rows[0u64].hwnd == 42u64
+    l.query = "g heimdall"
+    refresh_synthetic(mut l)
+    assert l.rows.len() == 1u64 && l.rows[0u64].kind == .Source
+    l.query = ""
+    refresh_synthetic(mut l)
+    assert l.rows.len() == 3u64
+}
+
+test "launcher selection clamp and query editing" {
+    let l = synthetic_state()
+    l.query = ""
+    refresh_synthetic(mut l)
+    move_selection(mut l, 99i64)
+    assert l.selected == 2u64
+    move_selection(mut l, -99i64)
+    assert l.selected == 0u64
+    let edited = "hello world"
+    delete_word(mut edited)
+    assert edited == "hello "
+    pop_char(mut edited)
+    assert edited == "hello"
+    assert on_text(mut l, "ab\u{8}c") == .Refresh
+    assert l.query == "abc"
+}
+
+test "launcher ext labels, single-key hotkey, wheel scroll" {
+    assert ext_label("report.Pdf", false) == "PDF"
+    assert ext_label("setup.exe", false) == "EXE"
+    assert ext_label("noext", false) == "file"
+    assert ext_label("folder.name", true) == "folder"
+    match parse_hotkey("Home") {
+        .Some(b) => {
+            assert b.0 == .SingleKey
+            assert b.1 == 0u32
+            assert b.2 == VK_HOME
+        },
+        .None => assert false,
+    }
+    match parse_hotkey("Alt+Space") {
+        .Some(b) => assert b.0 == .Combo && b.2 == VK_SPACE,
+        .None => assert false,
+    }
+    assert parse_hotkey("boguskey").is_none()
+    assert wheel_rows(-120i32) == 3i64
+    assert wheel_rows(120i32) == -3i64
+    assert wheel_rows(-360i32) == 9i64
+}

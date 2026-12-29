@@ -1,0 +1,466 @@
+namespace heimdall_blood.sources
+
+// Pure-Blood port of the non-file result producers in the original
+// crates/heimdall/src/sources.rs (see docs/original-inventory.md):
+// 60 Windows Settings / classic-tool rows, web prefixes g/ddg/yt/gh/wiki,
+// note, system commands, Heimdall commands, `?` help, and the
+// calculator / Base64 integration rows. No FFI, no effects: the caller
+// (GUI layer) renders Row values and executes `payload` by `action_kind`:
+//   .Setting  payload = ms-settings: URI or classic tool command line
+//   .Web      payload = fully built URL (query already URL-encoded)
+//   .System   payload = command id (lock/sleep/hibernate/restart/shutdown/
+//             sign-out/empty-recycle-bin/windows-settings)
+//   .Heimdall payload = command id (settings/open-config/rebuild-index/
+//             check-updates/import-flow/quit)
+//   .Note     payload = note text to append ("" = hint row, do not append)
+//   .Calc     payload = formatted result (Enter copies it)
+//   .Base64   payload = encoded/decoded text (Enter copies; "" = invalid)
+//   .Help     payload = text to insert into the search box on Enter
+// Apps, files, open windows, path browsing, pins/frecency and Control
+// Panel applet enumeration live in their own modules, not here.
+
+@derive(Copy, Eq) pub enum ActionKind {
+    Setting, Web, System, Heimdall, Note, Calc, Base64, Help
+}
+
+pub struct Row {
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub action_kind: ActionKind = .Help
+    pub payload: str = ""
+}
+
+pub struct SettingEntry {
+    pub title: str = ""
+    pub keywords: str = ""
+    pub uri: str = ""
+}
+
+pub struct WebPrefix {
+    pub key: str = ""
+    pub name: str = ""
+    pub url_template: str = ""
+}
+
+pub struct CommandEntry {
+    pub title: str = ""
+    pub keywords: str = ""
+    pub id: str = ""
+    pub heimdall: bool = false
+}
+
+priv fn add_setting(mut rows: Vec<SettingEntry>, title: str, keywords: str, uri: str) {
+    rows.push(SettingEntry { title: title.clone(), keywords: keywords.clone(), uri: uri.clone() })
+}
+
+// The 60 hardcoded rows of the original: 55 ms-settings: URIs plus
+// 5 classic tools (Control Panel, Device Manager, Environment variables,
+// Disk Management, Services). Live Control Panel applets are enumerated
+// separately by the shell layer.
+pub fn settings_entries() -> Vec<SettingEntry> {
+    let rows: Vec<SettingEntry> = []
+    add_setting(mut rows, "Display", "screen resolution scale brightness monitor hdr", "ms-settings:display")
+    add_setting(mut rows, "Night light", "blue light eye strain schedule", "ms-settings:nightlight")
+    add_setting(mut rows, "Sound", "audio speakers microphone output input volume", "ms-settings:sound")
+    add_setting(mut rows, "Volume mixer", "app volume per app audio levels", "ms-settings:apps-volume")
+    add_setting(mut rows, "Notifications", "alerts banners do not disturb focus assist", "ms-settings:notifications")
+    add_setting(mut rows, "Power & battery", "power options sleep battery saver screen timeout plan", "ms-settings:powersleep")
+    add_setting(mut rows, "Storage", "disk space storage sense cleanup drive", "ms-settings:storagesense")
+    add_setting(mut rows, "Multitasking", "snap windows alt tab virtual desktop", "ms-settings:multitasking")
+    add_setting(mut rows, "Clipboard", "clipboard history copy paste win v", "ms-settings:clipboard")
+    add_setting(mut rows, "About", "device specifications windows version ram processor pc name", "ms-settings:about")
+    add_setting(mut rows, "Bluetooth", "bluetooth devices pair headphones keyboard", "ms-settings:bluetooth")
+    add_setting(mut rows, "Printers & scanners", "printer scanner print queue", "ms-settings:printers")
+    add_setting(mut rows, "Mouse", "mouse pointer cursor speed scroll buttons", "ms-settings:mousetouchpad")
+    add_setting(mut rows, "Touchpad", "touchpad gestures tap scroll laptop pad", "ms-settings:devices-touchpad")
+    add_setting(mut rows, "Wi-Fi", "wifi wireless network internet connect ssid", "ms-settings:network-wifi")
+    add_setting(mut rows, "Network & internet", "network ethernet internet adapter status", "ms-settings:network")
+    add_setting(mut rows, "VPN", "vpn virtual private network tunnel", "ms-settings:network-vpn")
+    add_setting(mut rows, "Proxy", "proxy server manual automatic script", "ms-settings:network-proxy")
+    add_setting(mut rows, "Airplane mode", "airplane flight mode radios off", "ms-settings:network-airplanemode")
+    add_setting(mut rows, "Mobile hotspot", "hotspot share wifi tethering", "ms-settings:network-mobilehotspot")
+    add_setting(mut rows, "Personalization", "personalize appearance theme background colors", "ms-settings:personalization")
+    add_setting(mut rows, "Background", "wallpaper desktop background picture slideshow", "ms-settings:personalization-background")
+    add_setting(mut rows, "Colors", "dark mode light mode accent color transparency theme color", "ms-settings:colors")
+    add_setting(mut rows, "Themes", "theme pack desktop theme sounds cursor", "ms-settings:themes")
+    add_setting(mut rows, "Lock screen", "lock screen spotlight picture screensaver", "ms-settings:lockscreen")
+    add_setting(mut rows, "Start menu", "start menu pinned apps folders layout", "ms-settings:personalization-start")
+    add_setting(mut rows, "Taskbar", "taskbar pins tray system tray clock search icon", "ms-settings:taskbar")
+    add_setting(mut rows, "Fonts", "fonts typeface install font", "ms-settings:fonts")
+    add_setting(mut rows, "Installed apps", "uninstall remove apps programs installed size", "ms-settings:appsfeatures")
+    add_setting(mut rows, "Default apps", "default browser file associations open with", "ms-settings:defaultapps")
+    add_setting(mut rows, "Startup apps", "startup boot autostart launch programs", "ms-settings:startupapps")
+    add_setting(mut rows, "Optional features", "optional features add feature windows components", "ms-settings:optionalfeatures")
+    add_setting(mut rows, "Your info", "account profile picture microsoft account user", "ms-settings:yourinfo")
+    add_setting(mut rows, "Sign-in options", "pin password fingerprint face hello lock login", "ms-settings:signinoptions")
+    add_setting(mut rows, "Email & accounts", "email accounts mail calendar contacts add account", "ms-settings:emailandaccounts")
+    add_setting(mut rows, "Date & time", "date time clock timezone time zone format", "ms-settings:dateandtime")
+    add_setting(mut rows, "Language & region", "language region keyboard layout locale country", "ms-settings:regionlanguage")
+    add_setting(mut rows, "Typing", "typing keyboard autocorrect suggestions text input", "ms-settings:typing")
+    add_setting(mut rows, "Speech", "speech recognition voice dictation microphone language", "ms-settings:speech")
+    add_setting(mut rows, "Game Bar", "game bar xbox overlay capture record shortcut", "ms-settings:gaming-gamebar")
+    add_setting(mut rows, "Game Mode", "game mode gaming performance fps", "ms-settings:gaming-gamemode")
+    add_setting(mut rows, "Graphics", "graphics gpu display advanced refresh rate variable", "ms-settings:display-advancedgraphics")
+    add_setting(mut rows, "Accessibility", "accessibility ease of access vision hearing interaction", "ms-settings:easeofaccess")
+    add_setting(mut rows, "Text size", "text size bigger font scaling accessibility display", "ms-settings:easeofaccess-display")
+    add_setting(mut rows, "Magnifier", "magnifier zoom enlarge screen accessibility", "ms-settings:easeofaccess-magnifier")
+    add_setting(mut rows, "Narrator", "narrator screen reader voice accessibility", "ms-settings:easeofaccess-narrator")
+    add_setting(mut rows, "Privacy & security", "privacy security permissions app permissions tracking", "ms-settings:privacy")
+    add_setting(mut rows, "Camera permissions", "camera permission privacy webcam app access", "ms-settings:privacy-webcam")
+    add_setting(mut rows, "Microphone permissions", "microphone permission privacy mic app access", "ms-settings:privacy-microphone")
+    add_setting(mut rows, "Location permissions", "location permission privacy gps app access", "ms-settings:privacy-location")
+    add_setting(mut rows, "Windows Security", "windows security defender antivirus firewall protection virus", "ms-settings:windowsdefender")
+    add_setting(mut rows, "Windows Update", "windows update check updates patch download install", "ms-settings:windowsupdate")
+    add_setting(mut rows, "Recovery", "recovery reset pc restore startup repair go back", "ms-settings:recovery")
+    add_setting(mut rows, "Activation", "activation product key license windows activated", "ms-settings:activation")
+    add_setting(mut rows, "For developers", "developer mode for developers sudo dev drive", "ms-settings:developers")
+    add_setting(mut rows, "Control Panel", "control panel classic settings applets", "control.exe")
+    add_setting(mut rows, "Device Manager", "device manager drivers hardware devices disable", "devmgmt.msc")
+    add_setting(mut rows, "Environment variables", "environment variables path env vars system variables", "rundll32.exe sysdm.cpl,EditEnvironmentVariables")
+    add_setting(mut rows, "Disk Management", "disk management partitions format drive letter volumes", "diskmgmt.msc")
+    add_setting(mut rows, "Services", "services windows services start stop service manager", "services.msc")
+    rows
+}
+
+priv fn add_web(mut rows: Vec<WebPrefix>, key: str, name: str, url_template: str) {
+    rows.push(WebPrefix { key: key.clone(), name: name.clone(), url_template: url_template.clone() })
+}
+
+// Default [[web]] config entries; config.toml may replace/extend these.
+pub fn web_prefixes() -> Vec<WebPrefix> {
+    let rows: Vec<WebPrefix> = []
+    add_web(mut rows, "g", "Google", "https://www.google.com/search?q={q}")
+    add_web(mut rows, "ddg", "DuckDuckGo", "https://duckduckgo.com/?q={q}")
+    add_web(mut rows, "yt", "YouTube", "https://www.youtube.com/results?search_query={q}")
+    add_web(mut rows, "gh", "GitHub", "https://github.com/search?q={q}")
+    add_web(mut rows, "wiki", "Wikipedia", "https://en.wikipedia.org/w/index.php?search={q}")
+    rows
+}
+
+priv fn add_command(mut rows: Vec<CommandEntry>, title: str, keywords: str, id: str, heimdall: bool) {
+    rows.push(CommandEntry { title: title.clone(), keywords: keywords.clone(), id: id.clone(), heimdall })
+}
+
+pub fn system_commands() -> Vec<CommandEntry> {
+    let rows: Vec<CommandEntry> = []
+    add_command(mut rows, "Lock", "lock screen lock workstation win l secure", "lock", false)
+    add_command(mut rows, "Sleep", "sleep suspend standby put to sleep", "sleep", false)
+    add_command(mut rows, "Hibernate", "hibernate hibernation deep sleep", "hibernate", false)
+    add_command(mut rows, "Restart", "restart reboot restart pc", "restart", false)
+    add_command(mut rows, "Shut down", "shut down shutdown power off turn off pc", "shutdown", false)
+    add_command(mut rows, "Sign out", "sign out log out log off logout user", "sign-out", false)
+    add_command(mut rows, "Empty Recycle Bin", "empty recycle bin trash clear bin delete recycle", "empty-recycle-bin", false)
+    add_command(mut rows, "Windows Settings", "windows settings system settings open settings app", "windows-settings", false)
+    add_command(mut rows, "Heart Settings", "heart settings preferences options hotkey theme", "settings", true)
+    add_command(mut rows, "Open config file", "open config file config toml edit configuration", "open-config", true)
+    add_command(mut rows, "Rebuild file index", "rebuild file index reindex rescan files", "rebuild-index", true)
+    add_command(mut rows, "Check for updates", "check for updates update heart new version", "check-updates", true)
+    add_command(mut rows, "Import Flow Launcher web searches", "import flow launcher web searches flow custom search", "import-flow", true)
+    add_command(mut rows, "Quit Heart", "quit heart exit close launcher", "quit", true)
+    rows
+}
+
+// `?` help tips: title is the example, subtitle explains it, and the
+// example itself is inserted into the search box on Enter.
+pub fn help_tips() -> Vec<Row> {
+    let rows: Vec<Row> = []
+    add_tip(mut rows, "chr", "Find apps by prefix or acronym (try: vsc)")
+    add_tip(mut rows, "report ext:pdf", "Files: filter by extension (ext:pdf,docx)")
+    add_tip(mut rows, "holiday type:image", "Files: type:image video audio doc code archive app folder file")
+    add_tip(mut rows, "report in:documents", "Files: only inside a folder (repeatable)")
+    add_tip(mut rows, "report -in:node_modules", "Files: exclude a folder, path or drive")
+    add_tip(mut rows, "size:>100mb", "Files: size filter (size:<1mb, units k m g t)")
+    add_tip(mut rows, "mod:week", "Files: modified today yesterday week month year, or 3d 12h 2w")
+    add_tip(mut rows, "bluetooth", "Windows Settings and Control Panel by name (try: power options)")
+    add_tip(mut rows, "2^10 * 3", "Calculator: + - * / % ^, sqrt sin cos ln log pi e — Enter copies")
+    add_tip(mut rows, "b64 hello", "Base64 encode (b64d decodes) — Enter copies")
+    add_tip(mut rows, ">", "Switch between open windows")
+    add_tip(mut rows, "g query", "Web search: g ddg yt gh wiki, then your query")
+    add_tip(mut rows, "note buy milk", "Append a line to your Markdown notes file")
+    add_tip(mut rows, "lock", "System: lock sleep hibernate restart shut down sign out empty recycle bin")
+    add_tip(mut rows, "settings", "Heart settings (hotkey, theme, updates, recent items)")
+    add_tip(mut rows, "C:\\", "Browse a folder path; Tab completes a folder")
+    rows
+}
+
+priv fn add_tip(mut rows: Vec<Row>, example: str, subtitle: str) {
+    rows.push(Row { title: example.clone(), subtitle: subtitle.clone(), action_kind: .Help, payload: example.clone() })
+}
+
+priv fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn tokens_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            if cur.len() > 0u64 {
+                out.push(cur.to_str() ?? "")
+                cur.clear()
+            }
+        } else {
+            cur.push_byte(c)
+        }
+        i += 1u64
+    }
+    if cur.len() > 0u64 { out.push(cur.to_str() ?? "") }
+    out
+}
+
+// Score a folded query against a folded title + keyword synonyms.
+// Every query token must appear somewhere; -1 means no match.
+priv fn match_score(query: str, title: str, keywords: str) -> i64 {
+    let haystack = "$title $keywords"
+    let toks = tokens_of(query)
+    if toks.len() == 0u64 { return -1i64 }
+    let i: u64 = 0u64
+    while i < toks.len() {
+        if !haystack.contains(toks[i]) { return -1i64 }
+        i += 1u64
+    }
+    if title == query { return 100i64 }
+    if title.starts_with(query) { return 80i64 }
+    if title.contains(" $query") { return 60i64 }
+    if title.contains(query) { return 40i64 }
+    30i64
+}
+
+// Indices of `scores` sorted best-first (scores are small and few).
+priv fn ranked(scores: Vec<i64>) -> Vec<u64> {
+    let order: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < scores.len() {
+        if scores[i] >= 0i64 { order.push(i) }
+        i += 1u64
+    }
+    let a: u64 = 1u64
+    while a < order.len() {
+        let cur = order[a]
+        let b = a
+        while b > 0u64 && scores[order[b - 1u64]] < scores[cur] {
+            order[b] = order[b - 1u64]
+            b -= 1u64
+        }
+        order[b] = cur
+        a += 1u64
+    }
+    order
+}
+
+pub fn url_encode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let hex = "0123456789ABCDEF"
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        let plain = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+            || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 95u8 || c == 46u8 || c == 126u8
+        if plain {
+            out.push_byte(c)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex.byte((c >> 4u8).to_u64()))
+            out.push_byte(hex.byte((c & 15u8).to_u64()))
+        }
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+pub fn web_url(prefix: WebPrefix, query: str) -> str {
+    prefix.url_template.replace("{q}", url_encode(query))
+}
+
+priv fn first_word(s: str) -> str {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 32u8 || c == 9u8 { return s[0u64..i] }
+        i += 1u64
+    }
+    s.clone()
+}
+
+priv fn rest_after(s: str, word: str) -> str {
+    if s.len() <= word.len() { return "" }
+    s[word.len()..s.len()].trim()
+}
+
+// All rows this module contributes for `query`, best first within each
+// group. Prefix modes (help/note/b64/web) are exclusive, as in the
+// original; a normal query merges calc, system/Heimdall commands,
+// Windows Settings, then a bare-query web search row.
+pub fn match_sources(query: str) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    let q = query.trim()
+    if q.len() == 0u64 { return rows }
+    let folded = lower(q)
+
+    if q.starts_with("?") {
+        let filter = lower(q[1u64..q.len()].trim())
+        let tips = help_tips()
+        let i: u64 = 0u64
+        while i < tips.len() {
+            if filter.len() == 0u64
+                || match_score(filter, lower(tips[i].title), lower(tips[i].subtitle)) >= 0i64 {
+                rows.push(Row { title: tips[i].title.clone(), subtitle: tips[i].subtitle.clone(), action_kind: tips[i].action_kind, payload: tips[i].payload.clone() })
+            }
+            i += 1u64
+        }
+        return rows
+    }
+
+    let word = first_word(folded)
+    let rest = rest_after(q, word)
+
+    if word == "note" {
+        if rest.len() == 0u64 {
+            rows.push(Row { title: "note …", subtitle: "Type text to append it to your notes file", action_kind: .Note, payload: "" })
+        } else {
+            rows.push(Row { title: "Add note: $rest", subtitle: "Append to notes file", action_kind: .Note, payload: rest })
+        }
+        return rows
+    }
+
+    if word == "b64" || word == "b64d" {
+        if rest.len() == 0u64 {
+            rows.push(Row { title: "$word …", subtitle: if word == "b64" { "Type text to Base64-encode it" } else { "Paste Base64 to decode it" }, action_kind: .Base64, payload: "" })
+            return rows
+        }
+        if word == "b64" {
+            let encoded = heimdall_blood.b64.encode(rest)
+            rows.push(Row { title: encoded.clone(), subtitle: "Base64 encode — Enter copies", action_kind: .Base64, payload: encoded })
+        } else {
+            match heimdall_blood.b64.decode_text(rest) {
+                .Some(text) => rows.push(Row { title: text.clone(), subtitle: "Base64 decode — Enter copies", action_kind: .Base64, payload: text }),
+                .None => rows.push(Row { title: "Invalid Base64", subtitle: "Could not decode that input", action_kind: .Base64, payload: "" }),
+            }
+        }
+        return rows
+    }
+
+    let prefixes = web_prefixes()
+    let p: u64 = 0u64
+    while p < prefixes.len() {
+        if word == prefixes[p].key {
+            if rest.len() == 0u64 {
+                rows.push(Row { title: "${prefixes[p].key} …", subtitle: "Search ${prefixes[p].name}", action_kind: .Web, payload: "" })
+            } else {
+                rows.push(Row { title: "Search ${prefixes[p].name} for \"$rest\"", subtitle: web_url(prefixes[p], rest), action_kind: .Web, payload: web_url(prefixes[p], rest) })
+            }
+            return rows
+        }
+        p += 1u64
+    }
+
+    match heimdall_blood.calc.eval(q) {
+        .Some(value) => {
+            let text = heimdall_blood.calc.format(value)
+            rows.push(Row { title: "= $text", subtitle: "$q — Enter copies the result", action_kind: .Calc, payload: text })
+        },
+        .None => {},
+    }
+
+    let commands = system_commands()
+    let cmd_scores: Vec<i64> = []
+    let c: u64 = 0u64
+    while c < commands.len() {
+        cmd_scores.push(match_score(folded, lower(commands[c].title), commands[c].keywords))
+        c += 1u64
+    }
+    let cmd_order = ranked(cmd_scores)
+    let ci: u64 = 0u64
+    while ci < cmd_order.len() && ci < 4u64 {
+        let cmd = commands[cmd_order[ci]]
+        rows.push(Row {
+            title: cmd.title.clone(),
+            subtitle: if cmd.heimdall { "Heart command" } else { "System command" },
+            action_kind: if cmd.heimdall { .Heimdall } else { .System },
+            payload: cmd.id.clone(),
+        })
+        ci += 1u64
+    }
+
+    let settings = settings_entries()
+    let set_scores: Vec<i64> = []
+    let s: u64 = 0u64
+    while s < settings.len() {
+        set_scores.push(match_score(folded, lower(settings[s].title), settings[s].keywords))
+        s += 1u64
+    }
+    let set_order = ranked(set_scores)
+    let si: u64 = 0u64
+    while si < set_order.len() && si < 8u64 {
+        let entry = settings[set_order[si]]
+        rows.push(Row { title: entry.title.clone(), subtitle: "Windows Settings — ${entry.uri}", action_kind: .Setting, payload: entry.uri.clone() })
+        si += 1u64
+    }
+
+    // Bare query also offers a web search, as in the original.
+    rows.push(Row {
+        title: "Search Google for \"$q\"",
+        subtitle: web_url(prefixes[0u64], q),
+        action_kind: .Web,
+        payload: web_url(prefixes[0u64], q),
+    })
+    rows
+}
+
+test "settings table has 60 entries" {
+    let entries = settings_entries()
+    assert entries.len() == 60u64
+    assert entries[0u64].uri == "ms-settings:display"
+    assert entries[59u64].title == "Services"
+}
+
+test "web prefixes and encoding" {
+    let prefixes = web_prefixes()
+    assert prefixes.len() == 5u64
+    assert web_url(prefixes[0u64], "a b&c") == "https://www.google.com/search?q=a%20b%26c"
+    let rows = match_sources("yt lo fi beats")
+    assert rows.len() == 1u64
+    assert rows[0u64].action_kind == .Web
+    assert rows[0u64].payload == "https://www.youtube.com/results?search_query=lo%20fi%20beats"
+}
+
+test "settings synonyms" {
+    let dark = match_sources("dark mode")
+    assert dark[0u64].action_kind == .Setting
+    assert dark[0u64].payload == "ms-settings:colors"
+    let power = match_sources("power options")
+    assert power[0u64].payload == "ms-settings:powersleep"
+    let uninstall = match_sources("uninstall")
+    assert uninstall[0u64].payload == "ms-settings:appsfeatures"
+}
+
+test "system, note, calc, b64, help" {
+    let lock = match_sources("lock")
+    assert lock[0u64].action_kind == .System
+    assert lock[0u64].payload == "lock"
+    let bin = match_sources("empty recycle bin")
+    assert bin[0u64].payload == "empty-recycle-bin"
+    let note = match_sources("note buy milk")
+    assert note.len() == 1u64 && note[0u64].payload == "buy milk"
+    let calc = match_sources("2^10 * 3")
+    assert calc[0u64].action_kind == .Calc && calc[0u64].payload == "3072"
+    let enc = match_sources("b64 hello")
+    assert enc[0u64].payload == "aGVsbG8="
+    let dec = match_sources("b64d aGVsbG8=")
+    assert dec[0u64].payload == "hello"
+    let bad = match_sources("b64d !!!")
+    assert bad[0u64].payload == ""
+    let help = match_sources("?")
+    assert help.len() == help_tips().len()
+    assert match_sources("").len() == 0u64
+}

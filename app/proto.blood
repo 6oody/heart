@@ -1,0 +1,135 @@
+namespace heimdall_blood.proto
+
+// Wire protocol between launcher and indexer over a message-mode
+// named pipe, byte-compatible with crates/heimdall-core/src/proto.rs:
+//   Request:  [op: u8][limit: u32 le][query: utf8...]
+//   Search:   [n: u32][total: u64][micros: u32]
+//             then n x [dir: u8][score: i32][len: u16][path: utf8]
+//   Status:   [volumes: u32][entries: u64][ntfs: u8]
+
+pub const OP_SEARCH: u8 = 1u8
+pub const OP_STATUS: u8 = 2u8
+
+pub struct Hit {
+    pub path: str = ""
+    pub dir: bool = false
+    pub score: i64 = 0i64
+}
+
+pub fn encode_request(op: u8, limit: u32, query: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(5u64 + query.len())
+    out.push_byte(op)
+    out.push_u32_le(limit)
+    out.push_str(query)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// (op, limit, query)
+pub fn decode_request(frame: [u8]) -> Option<(u8, u32, str)> {
+    if frame.len() < 5u64 { return .None }
+    let limit: u32 = frame[1u64].to_u32()
+        | (frame[2u64].to_u32() << 8u32)
+        | (frame[3u64].to_u32() << 16u32)
+        | (frame[4u64].to_u32() << 24u32)
+    let query = std.text.from_utf8_slice(frame[5u64..frame.len()]) ?? return .None
+    .Some((frame[0u64], limit, query.clone()))
+}
+
+pub fn encode_results(hits: Vec<Hit>, total: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(hits.len().to_u32())
+    out.push_u64_le(total)
+    out.push_u32_le(0u32)
+    for hit in hits {
+        out.push_byte(if hit.dir { 1u8 } else { 0u8 })
+        out.push_u32_le(hit.score.to_i32().to_u32())
+        let path = if hit.path.len() > 65535u64 {
+            hit.path[0u64..hit.path.floor_char_boundary(65535u64)]
+        } else {
+            hit.path
+        }
+        out.push_u16_le(path.len().to_u16())
+        out.push_str(path)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn u32_at(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1u64].to_u32() << 8u32)
+        | (b[at + 2u64].to_u32() << 16u32) | (b[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn u64_at(b: [u8], at: u64) -> u64 {
+    u32_at(b, at).to_u64() | (u32_at(b, at + 4u64).to_u64() << 32u64)
+}
+
+// (hits, total)
+pub fn decode_results(frame: [u8]) -> Option<(Vec<Hit>, u64)> {
+    if frame.len() < 16u64 { return .None }
+    let n = u32_at(frame, 0u64).to_u64()
+    let total = u64_at(frame, 4u64)
+    let hits: Vec<Hit> = []
+    let at: u64 = 16u64
+    let i: u64 = 0u64
+    while i < n {
+        if at + 7u64 > frame.len() { return .None }
+        let dir = frame[at] != 0u8
+        let score = u32_at(frame, at + 1u64).to_i32().to_i64()
+        let len: u64 = frame[at + 5u64].to_u64() | (frame[at + 6u64].to_u64() << 8u64)
+        at += 7u64
+        if at + len > frame.len() { return .None }
+        let path = std.text.from_utf8_slice(frame[at..at + len]) ?? return .None
+        hits.push(Hit { path: path.clone(), dir, score })
+        at += len
+        i += 1u64
+    }
+    .Some((hits, total))
+}
+
+pub fn encode_status(volumes: u32, entries: u64, ntfs: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(13u64)
+    out.push_u32_le(volumes)
+    out.push_u64_le(entries)
+    out.push_byte(if ntfs { 1u8 } else { 0u8 })
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// (volumes, entries, ntfs)
+pub fn decode_status(frame: [u8]) -> Option<(u32, u64, bool)> {
+    if frame.len() < 13u64 { return .None }
+    .Some((u32_at(frame, 0u64), u64_at(frame, 4u64), frame[12u64] != 0u8))
+}
+
+test "proto framing matches rust wire format" {
+    let frame = encode_request(OP_SEARCH, 40u32, "report")
+    assert frame.len() == 11u64
+    assert frame[0u64] == OP_SEARCH
+    assert frame[1u64] == 40u8
+    match decode_request(frame) {
+        .Some(req) => {
+            assert req.0 == OP_SEARCH
+            assert req.1 == 40u32
+            assert req.2 == "report"
+        },
+        .None => assert false,
+    }
+    assert decode_request([1u8, 2u8]).is_none()
+    let hits: Vec<Hit> = [Hit { path: "C:\\Report.pdf", dir: false, score: 123i64 }]
+    match decode_results(encode_results(hits, 7u64)) {
+        .Some(pair) => {
+            assert pair.1 == 7u64
+            assert pair.0.len() == 1u64
+            assert pair.0[0u64].path == "C:\\Report.pdf"
+            assert pair.0[0u64].score == 123i64
+        },
+        .None => assert false,
+    }
+    match decode_status(encode_status(5u32, 2000000u64, true)) {
+        .Some(st) => {
+            assert st.0 == 5u32
+            assert st.1 == 2000000u64
+            assert st.2
+        },
+        .None => assert false,
+    }
+}

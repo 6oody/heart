@@ -1,0 +1,575 @@
+namespace heimdall_blood.win_apps
+
+// Windows app/window/clipboard layer for the Heimdall Blood port:
+// shell:AppsFolder enumeration (classic + Store/UWP AUMID), launching
+// (incl. ms-settings: URIs and shell:AppsFolder\<aumid>), run-as-admin,
+// reveal-in-Explorer, copy-path-to-clipboard, the `>` open-window
+// switcher, and shell icon handles.
+//
+// Patterns adapted from p-otero/vein (MIT) platform/apps.blood,
+// platform/com.blood, platform/win.blood, platform/clipboard.blood and
+// capture/capture.blood (COM vtable calls via @indirect, GUID layout,
+// SHELLEXECUTEINFOW packing, EnumWindows callback buffer); code here is
+// written for Heimdall, not copied wholesale.
+//
+// ---- package.blood merge (ffi) ----
+// ffi: Ffi {
+//     symbols: ["@indirect", "heimdall_each_window", "memcpy",
+//         "CoInitializeEx", "CoUninitialize", "CoTaskMemFree",
+//         "SHGetKnownFolderItem", "PSGetPropertyKeyFromName",
+//         "ShellExecuteExW", "SHGetFileInfoW", "DestroyIcon",
+//         "ILCreateFromPathW", "ILFree", "SHOpenFolderAndSelectItems",
+//         "EnumWindows", "IsWindowVisible", "GetWindow",
+//         "GetWindowTextW", "GetWindowTextLengthW", "IsIconic",
+//         "ShowWindow", "SetForegroundWindow", "AllowSetForegroundWindow",
+//         "BringWindowToTop", "GetWindowThreadProcessId", "OpenProcess",
+//         "QueryFullProcessImageNameW", "CloseHandle",
+//         "DwmGetWindowAttribute",
+//         "OpenClipboard", "EmptyClipboard", "SetClipboardData",
+//         "CloseClipboard", "GlobalAlloc", "GlobalLock", "GlobalUnlock",
+//         "GlobalFree", "Sleep", "GetProcessHeap", "HeapAlloc", "HeapFree"]
+//     windows: Link { libs: ["ole32", "shell32", "user32", "kernel32",
+//                            "propsys", "dwmapi"] }
+// }
+// (vein also puts "libvcruntime" first so the exe needs no
+// VCRUNTIME140.dll; adopt or not at packaging time.)
+//
+// Callers wire the service once at the root: provide { WinApps }.
+// Every public fn below declares needs { WinApps }.
+//
+// Notes / gaps:
+// - icon_handle is SHGetFileInfoW (real file paths). AUMID /
+//   ms-settings: targets have no file path; their icons need
+//   IShellItemImageFactory::GetImage (HBITMAP), not done here.
+//   Returned HICON is caller-owned: destroy_icon() it.
+// - launch_admin only elevates plain paths; packaged AUMIDs and
+//   ms-settings: URIs cannot be elevated via the runas verb and
+//   return false.
+// - The 60-row Windows Settings table itself lives with the sources
+//   layer; launch() already accepts its ms-settings: URIs verbatim.
+
+pub shareable extern service WinApps {
+    // COM vtable calls: first arg is the function pointer read out of
+    // the object's vtable (see slot()).
+    @indirect fn com_plain(f: u64, this: u64) -> i32;
+    @indirect fn com_query(f: u64, this: u64, @ptr id: [u64], @ptr mut out: [u64]) -> i32;
+    @indirect fn com_bind(f: u64, this: u64, context: u64, @ptr which: [u64], @ptr id: [u64], @ptr mut out: [u64]) -> i32;
+    @indirect fn com_next(f: u64, this: u64, n: u32, @ptr mut items: [u64], @ptr mut got: [u32]) -> i32;
+    @indirect fn com_name(f: u64, this: u64, kind: u32, @ptr mut out: [u64]) -> i32;
+    @indirect fn com_string(f: u64, this: u64, @ptr key: [u32], @ptr mut out: [u64]) -> i32;
+    @indirect fn com0(f: u64, this: u64) -> i32;
+    @indirect fn com_qi(f: u64, this: u64, @ptr id: [u64], @ptr mut out: [u64]) -> i32;
+    @indirect fn com_out(f: u64, this: u64, @ptr mut out: [u64]) -> i32;
+    @indirect fn com_parent(f: u64, this: u64, @ptr id: [u64], @ptr mut out: [u64]) -> i32;
+    @indirect fn com_swap_create(f: u64, this: u64, device: u64, @ptr desc: [u32], restrict: u64, @ptr mut swap: [u64]) -> i32;
+    @indirect fn com_target(f: u64, this: u64, hwnd: u64, top: i32, @ptr mut out: [u64]) -> i32;
+    @indirect fn com_one(f: u64, this: u64, arg: u64) -> i32;
+    @indirect fn com_copy(f: u64, this: u64, dst: u64, src: u64);
+    @indirect fn com_tex(f: u64, this: u64, @ptr desc: [u32], init: u64, @ptr mut out: [u64]) -> i32;
+    @indirect fn com_srv(f: u64, this: u64, res: u64, desc: u64, @ptr mut out: [u64]) -> i32;
+    @indirect fn com_shader(f: u64, this: u64, @ptr code: [u8], len: u64, linkage: u64, @ptr mut out: [u64]) -> i32;
+    @indirect fn com_buffer(f: u64, this: u64, @ptr desc: [u32], init: u64, @ptr mut out: [u64]) -> i32;
+    @indirect fn com_sampler(f: u64, this: u64, @ptr desc: [u32], @ptr mut out: [u64]) -> i32;
+    @indirect fn com_update(f: u64, this: u64, res: u64, sub: u32, box_: u64, @ptr data: [u32], pitch: u32, depth: u32);
+    @indirect fn com_map(f: u64, this: u64, res: u64, sub: u32, kind: u32, flags: u32, @ptr mut mapped: [u64]) -> i32;
+    @indirect fn com_unmap(f: u64, this: u64, res: u64, sub: u32);
+    @indirect fn com_om(f: u64, this: u64, n: u32, @ptr views: [u64], depth: u64);
+    @indirect fn com_clear(f: u64, this: u64, view: u64, @ptr colour: [f32]);
+    @indirect fn com_viewport(f: u64, this: u64, n: u32, @ptr vp: [f32]);
+    @indirect fn com_topo(f: u64, this: u64, topo: u32);
+    @indirect fn com_setshader(f: u64, this: u64, shader: u64, instances: u64, n: u32);
+    @indirect fn com_setcb(f: u64, this: u64, start: u32, n: u32, @ptr bufs: [u64]);
+    @indirect fn com_setsrv(f: u64, this: u64, start: u32, n: u32, @ptr views: [u64]);
+    @indirect fn com_draw(f: u64, this: u64, n: u32, start: u32);
+    @indirect fn com_present(f: u64, this: u64, sync: u32, flags: u32) -> i32;
+    @indirect fn com_getbuffer(f: u64, this: u64, index: u32, @ptr id: [u64], @ptr mut out: [u64]) -> i32;
+    @indirect fn com_resize(f: u64, this: u64, count: u32, w: u32, h: u32, format: u32, flags: u32) -> i32;
+    @indirect fn com_blob_ptr(f: u64, this: u64) -> u64;
+    @indirect fn com_blob_size(f: u64, this: u64) -> u64;
+
+    // EnumWindows callback (defined below with @c_fn).
+    @c_symbol("heimdall_each_window") fn each_window() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+
+    // Raw memory (memcpy) for vtable reads, wide-string addresses and
+    // clipboard/global-heap writes.
+    fn read16(@ptr mut to: [u16], from: u64, n: u64) -> u64 = "memcpy";
+    fn read64(@ptr mut to: [u64], from: u64, n: u64) -> u64 = "memcpy";
+    fn write64(to: u64, @ptr from: [u64], n: u64) -> u64 = "memcpy";
+    fn write16(to: u64, @ptr from: [u16], n: u64) -> u64 = "memcpy";
+    fn address16(@ptr of: [u16], @ptr same: [u16], n: u64) -> u64 = "memcpy";
+
+    // COM / Shell.
+    fn com_start(reserved: u64, how: u32) -> i32 = "CoInitializeEx";
+    fn com_end() = "CoUninitialize";
+    fn task_free(p: u64) = "CoTaskMemFree";
+    fn known_item(@ptr folder: [u64], flags: u32, token: u64, @ptr id: [u64], @ptr mut out: [u64]) -> i32 = "SHGetKnownFolderItem";
+    fn property_key(@ptr name: [u16], @ptr mut key: [u32]) -> i32 = "PSGetPropertyKeyFromName";
+    fn execute(@ptr mut info: [u64]) -> i32 = "ShellExecuteExW";
+    fn file_info(@ptr path: [u16], attrs: u32, @ptr mut info: [u64], bytes: u32, flags: u32) -> u64 = "SHGetFileInfoW";
+    fn destroy_icon(h: u64) -> i32 = "DestroyIcon";
+    fn pidl_of(@ptr path: [u16]) -> u64 = "ILCreateFromPathW";
+    fn pidl_free(p: u64) = "ILFree";
+    fn open_and_select(folder: u64, n: u32, items: u64, flags: u32) -> i32 = "SHOpenFolderAndSelectItems";
+
+    // Windows / processes.
+    fn enum_windows(each: u64, found: u64) -> i32 = "EnumWindows";
+    fn is_visible(h: u64) -> i32 = "IsWindowVisible";
+    fn related_window(h: u64, how: u32) -> u64 = "GetWindow";
+    fn window_text(h: u64, @ptr mut text: [u16], n: i32) -> i32 = "GetWindowTextW";
+    fn window_text_len(h: u64) -> i32 = "GetWindowTextLengthW";
+    fn is_minimised(h: u64) -> i32 = "IsIconic";
+    fn show(h: u64, how: i32) -> i32 = "ShowWindow";
+    fn set_foreground(h: u64) -> i32 = "SetForegroundWindow";
+    fn allow_foreground(process: u32) -> i32 = "AllowSetForegroundWindow";
+    fn bring_to_top(h: u64) -> i32 = "BringWindowToTop";
+    fn thread_of(h: u64, @ptr mut process: [u32]) -> u32 = "GetWindowThreadProcessId";
+    fn open_process(access: u32, inherit: i32, id: u32) -> u64 = "OpenProcess";
+    fn process_image(p: u64, flags: u32, @ptr mut path: [u16], @ptr mut n: [u32]) -> i32 = "QueryFullProcessImageNameW";
+    fn close_handle(h: u64) -> i32 = "CloseHandle";
+    fn dwm_get(h: u64, what: u32, @ptr mut value: [i32], n: u32) -> i32 = "DwmGetWindowAttribute";
+
+    // Clipboard / heap.
+    fn open_clipboard(owner: u64) -> i32 = "OpenClipboard";
+    fn empty_clipboard() -> i32 = "EmptyClipboard";
+    fn set_clipboard(format: u32, data: u64) -> u64 = "SetClipboardData";
+    fn close_clipboard() -> i32 = "CloseClipboard";
+    fn global_alloc(flags: u32, n: u64) -> u64 = "GlobalAlloc";
+    fn global_lock(m: u64) -> u64 = "GlobalLock";
+    fn global_unlock(m: u64) -> i32 = "GlobalUnlock";
+    fn global_free(m: u64) -> u64 = "GlobalFree";
+    fn pause(ms: u32) = "Sleep";
+    fn process_heap() -> u64 = "GetProcessHeap";
+    fn heap_alloc(heap: u64, flags: u32, n: u64) -> u64 = "HeapAlloc";
+    fn heap_free(heap: u64, flags: u32, at: u64) -> i32 = "HeapFree";
+}
+
+@derive(Copy, Eq) pub enum AppKind { Packaged, Desktop, Setting, Url }
+
+pub struct AppEntry {
+    pub name: str
+    // AUMID for packaged apps, exe/lnk target path for desktop apps,
+    // ms-settings: URI for settings rows, URL for web shortcuts.
+    pub aumid_or_path: str
+    pub kind: AppKind
+}
+
+pub struct WinEntry {
+    pub hwnd: u64
+    pub title: str
+    pub exe: str
+}
+
+pub fn kind_label(kind: AppKind) -> str {
+    match kind {
+        .Packaged => "app",
+        .Desktop => "app",
+        .Setting => "setting",
+        .Url => "link",
+    }
+}
+
+// ---- small helpers (pure) ----
+
+fn wide(t: str) -> Vec<u16> { std.sys.utf8_to_utf16_nul(t) }
+
+fn narrow(units: [u16]) -> str {
+    let n: u64 = 0u64
+    while n < units.len() && units[n] != 0u16 { n += 1u64 }
+    let out = std.text.Builder.new()
+    let i: u64 = 0u64
+    while i < n {
+        let u = units[i].to_u32()
+        i += 1u64
+        if u >= 55296u32 && u < 56320u32 && i < n && units[i] >= 56320u16 && units[i] < 57344u16 {
+            let _ = out.push_scalar(65536u32 + ((u - 55296u32) << 10u32) + (units[i].to_u32() - 56320u32))
+            i += 1u64
+        } else if u >= 55296u32 && u < 57344u32 { let _ = out.push_scalar(65533u32) } else { let _ = out.push_scalar(u) }
+    }
+    std.text.Builder.finish(move out)
+}
+
+/// A GUID written as Microsoft does, laid out in memory (little-endian
+/// first three fields), as two u64 words.
+fn guid(text: str) -> [u64; 2] {
+    let digits: Vec<u64> = []
+    for c in text.chars() {
+        let n: u32 = c
+        if n >= 48u32 && n <= 57u32 { digits.push((n - 48u32).to_u64()) } else if n >= 97u32 && n <= 102u32 { digits.push((n - 87u32).to_u64()) } else if n >= 65u32 && n <= 70u32 { digits.push((n - 55u32).to_u64()) }
+    }
+    if digits.len() != 32u64 { return [0u64, 0u64] }
+    let byte = [3u64, 2u64, 1u64, 0u64, 5u64, 4u64, 7u64, 6u64, 8u64, 9u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64]
+    let out: [u64; 2] = [0u64, 0u64]
+    for i in 0u64..16u64 {
+        let v = (digits[byte[i] * 2u64] << 4u32) | digits[byte[i] * 2u64 + 1u64]
+        let word = i / 8u64
+        out[word] = out[word] | (v << ((i % 8u64) * 8u64).to_u32())
+    }
+    out
+}
+
+fn base_name(path: str) -> str {
+    let cut: u64 = 0u64
+    for i in 0u64..path.len() {
+        if path[i..i + 1u64] == "\\" || path[i..i + 1u64] == "/" { cut = i + 1u64 }
+    }
+    if cut == 0u64 { path.clone() } else { path[cut..path.len()].clone() }
+}
+
+/// What ShellExecuteExW should actually be handed for a stored target:
+/// bare AUMIDs go through shell:AppsFolder, everything else (paths,
+/// ms-settings:, shell:, http(s):) is already launchable as-is.
+pub fn launch_target(target: str) -> str {
+    if target.contains("!") && !target.contains("\\") && !target.contains("/") && !target.contains(":") {
+        "shell:AppsFolder\\$target"
+    } else {
+        target.clone()
+    }
+}
+
+fn is_uri(target: str) -> bool {
+    target.starts_with("ms-settings:") || target.starts_with("shell:") || target.starts_with("http://") || target.starts_with("https://")
+}
+
+// ---- COM plumbing ----
+
+/// Function pointer number `i` in an object's vtable.
+fn slot(this: u64, i: u64) -> u64 needs { WinApps } {
+    let p: [u64; 1] = [0u64]
+    let _ = WinApps.read64(mut p, this, 8u64)
+    let at = p[0] + i * 8u64
+    let _ = WinApps.read64(mut p, at, 8u64)
+    p[0]
+}
+
+fn release(this: u64) needs { WinApps } {
+    if this != 0u64 { let _ = WinApps.com_plain(slot(this, 2u64), this) }
+}
+
+fn as_interface(this: u64, id: [u64; 2]) -> u64 needs { WinApps } {
+    if this == 0u64 { return 0u64 }
+    let out: [u64; 1] = [0u64]
+    if WinApps.com_query(slot(this, 0u64), this, id, mut out) < 0i32 { 0u64 } else { out[0] }
+}
+
+/// NUL-terminated UTF-16 at a raw address, copied out.
+fn text_at(at: u64) -> str needs { WinApps } {
+    if at == 0u64 { return "" }
+    let units: Vec<u16> = []
+    let one: [u16; 1] = [0u16]
+    let p = at
+    loop {
+        let _ = WinApps.read16(mut one, p, 2u64)
+        if one[0] == 0u16 || units.len() >= 8192u64 { break }
+        units.push(one[0])
+        p += 2u64
+    }
+    narrow(units.view_of())
+}
+
+/// A CoTaskMem string Windows allocated: copy it, then free it.
+fn taken(at: u64) -> str needs { WinApps } {
+    let text = text_at(at)
+    if at != 0u64 { WinApps.task_free(at) }
+    text
+}
+
+/// CoInitializeEx (apartment + no OLE1 DDE). Returns true when this
+/// call owns a matching CoUninitialize; RPC_E_CHANGED_MODE means COM
+/// is already up in another mode, which is fine to use as-is.
+fn com_begin() -> bool needs { WinApps } {
+    let hr = WinApps.com_start(0u64, 6u32)
+    hr == 0i32 || hr == 1i32
+}
+
+fn com_done(owned: bool) needs { WinApps } {
+    if owned { WinApps.com_end() }
+}
+
+// ---- apps: shell:AppsFolder ----
+
+const IID_SHELL_ITEM: str = "43826d1e-e718-42ee-bc55-a1e261c37bfe"
+const IID_SHELL_ITEM_2: str = "7e9fb0d3-919f-4307-ab2e-9b1860310c93"
+const FOLDERID_APPS_FOLDER: str = "1e87508d-89c2-42f0-8a7e-645a0f50ca58"
+const BHID_ENUM_ITEMS: str = "94f60519-2850-4924-aa5a-d15e84868039"
+const IID_ENUM_SHELL_ITEMS: str = "70629033-e363-4a28-a567-0db78006e6d7"
+
+struct PropKeys { aumid: [u32; 5], target: [u32; 5], url: [u32; 5] }
+
+fn prop_key(name: str) -> [u32; 5] needs { WinApps } {
+    let key: [u32; 5] = [0u32; 5]
+    let _ = WinApps.property_key(wide(name).view_of(), mut key)
+    key
+}
+
+/// IShellItem2::GetString (vtable slot 17) for one property.
+fn prop_string(item2: u64, key: [u32; 5]) -> str needs { WinApps } {
+    let out: [u64; 1] = [0u64]
+    if item2 == 0u64 || WinApps.com_string(slot(item2, 17u64), item2, key, mut out) < 0i32 { return "" }
+    taken(out[0])
+}
+
+fn entry_of(item: u64, keys: PropKeys) -> Option<AppEntry> needs { WinApps } {
+    // IShellItem::GetDisplayName (slot 5), SIGDN_NORMALDISPLAY = 0.
+    let out: [u64; 1] = [0u64]
+    if WinApps.com_name(slot(item, 5u64), item, 0u32, mut out) < 0i32 { return .None }
+    let name = taken(out[0]).trim().clone()
+    if name.len() == 0u64 { return .None }
+    let item2 = as_interface(item, guid(IID_SHELL_ITEM_2))
+    if item2 == 0u64 { return .None }
+    let aumid = prop_string(item2, keys.aumid)
+    let path = prop_string(item2, keys.target)
+    let url = prop_string(item2, keys.url)
+    release(item2)
+    if path.len() > 0u64 {
+        .Some(AppEntry { name: move name, aumid_or_path: move path, kind: .Desktop })
+    } else if aumid.len() > 0u64 {
+        let kind = if aumid.contains("!") { AppKind.Packaged } else { AppKind.Desktop }
+        .Some(AppEntry { name: move name, aumid_or_path: move aumid, kind })
+    } else if url.len() > 0u64 {
+        .Some(AppEntry { name: move name, aumid_or_path: move url, kind: .Url })
+    } else {
+        .None
+    }
+}
+
+fn list_apps_inner() -> Vec<AppEntry> needs { WinApps } {
+    let keys = PropKeys {
+        aumid: prop_key("System.AppUserModel.ID"),
+        target: prop_key("System.Link.TargetParsingPath"),
+        url: prop_key("System.ItemUrl"),
+    }
+    let folder: [u64; 1] = [0u64]
+    if WinApps.known_item(guid(FOLDERID_APPS_FOLDER), 0u32, 0u64, guid(IID_SHELL_ITEM), mut folder) < 0i32 { return [] }
+    defer release(folder[0])
+    // IShellItem::BindToHandler (slot 3) -> IEnumShellItems.
+    let list: [u64; 1] = [0u64]
+    if WinApps.com_bind(slot(folder[0], 3u64), folder[0], 0u64, guid(BHID_ENUM_ITEMS), guid(IID_ENUM_SHELL_ITEMS), mut list) < 0i32 { return [] }
+    defer release(list[0])
+    let apps: Vec<AppEntry> = []
+    let seen: Set<str> = Set.new()
+    loop {
+        // IEnumShellItems::Next (slot 3), in batches.
+        let items: [u64; 32] = [0u64; 32]
+        let got: [u32; 1] = [0u32]
+        if WinApps.com_next(slot(list[0], 3u64), list[0], 32u32, mut items, mut got) < 0i32 || got[0] == 0u32 { return apps }
+        for i in 0u64..got[0].to_u64() {
+            match entry_of(items[i], keys) {
+                .Some(app) => {
+                    let dedup = "${std.text.lower(app.name)}|${std.text.lower(app.aumid_or_path)}"
+                    if seen.insert(dedup) { apps.push(app) }
+                },
+                .None => {},
+            }
+            release(items[i])
+        }
+    }
+}
+
+/// Every app in shell:AppsFolder: classic desktop programs and
+/// Store/UWP packages alike, deduplicated by name+target.
+pub fn list_apps() -> Vec<AppEntry> needs { WinApps } {
+    let owned = com_begin()
+    let apps = list_apps_inner()
+    com_done(owned)
+    apps
+}
+
+// ---- launching ----
+
+fn shell_execute(file: str, verb: str) -> bool needs { WinApps } {
+    let texts: [Vec<u16>; 2] = [wide(verb), wide(file)]
+    let at: [u64; 2] = [0u64; 2]
+    for i in 0u64..2u64 {
+        if texts[i].len() > 1u64 { at[i] = WinApps.address16(texts[i].view_of(), texts[i].view_of(), 0u64) }
+    }
+    // SHELLEXECUTEINFOW (112 bytes): cbSize, fMask, hwnd, lpVerb,
+    // lpFile, lpParameters, lpDirectory, nShow, ...
+    // fMask = SEE_MASK_NOASYNC (0x100) | SEE_MASK_FLAG_NO_UI (0x400).
+    let info: [u64; 14] = [0u64; 14]
+    info[0] = 112u64 | (0x500u64 << 32u32)
+    info[2] = at[0]
+    info[3] = at[1]
+    info[6] = 1u64
+    let owned = com_begin()
+    let done = WinApps.execute(mut info)
+    com_done(owned)
+    // The wide texts must stay alive until the call returns.
+    done != 0i32 && texts[1].len() > 1u64
+}
+
+/// Open an app/path/URI as Explorer would. Bare AUMIDs are routed via
+/// shell:AppsFolder\<aumid>; ms-settings: URIs and paths pass through.
+pub fn launch(target: str) -> bool needs { WinApps } {
+    if target.trim().len() == 0u64 { return false }
+    shell_execute(launch_target(target), "open")
+}
+
+/// Run a desktop program elevated (Ctrl+Shift+Enter). Packaged AUMIDs
+/// and settings URIs cannot elevate this way and return false.
+pub fn launch_admin(target: str) -> bool needs { WinApps } {
+    if target.trim().len() == 0u64 || is_uri(target) || launch_target(target) != target { return false }
+    shell_execute(target, "runas")
+}
+
+/// Ctrl+Enter: open Explorer with the file selected.
+pub fn reveal(path: str) -> bool needs { WinApps } {
+    if path.trim().len() == 0u64 || is_uri(path) { return false }
+    let owned = com_begin()
+    let pidl = WinApps.pidl_of(wide(path).view_of())
+    let done = if pidl == 0u64 { false } else { WinApps.open_and_select(pidl, 0u32, 0u64, 0u32) >= 0i32 }
+    if pidl != 0u64 { WinApps.pidl_free(pidl) }
+    com_done(owned)
+    done
+}
+
+// ---- clipboard ----
+
+/// Ctrl+C: put text (a path, a calc result, ...) on the clipboard as
+/// CF_UNICODETEXT. Retries briefly; another app may hold it.
+pub fn copy_text(s: str) -> bool needs { WinApps } {
+    let opened = false
+    for i in 0u64..15u64 {
+        if WinApps.open_clipboard(0u64) != 0i32 { opened = true; break }
+        if i < 14u64 { WinApps.pause(10u32) }
+    }
+    if !opened { return false }
+    let done = false
+    if WinApps.empty_clipboard() != 0i32 {
+        let units = wide(s)
+        let bytes = units.len() * 2u64
+        let block = WinApps.global_alloc(2u32, bytes)
+        if block != 0u64 {
+            let at = WinApps.global_lock(block)
+            if at != 0u64 {
+                let _ = WinApps.write16(at, units.view_of(), bytes)
+                let _ = WinApps.global_unlock(block)
+                // CF_UNICODETEXT = 13. On success the clipboard owns
+                // the block; on failure we still do.
+                if WinApps.set_clipboard(13u32, block) != 0u64 { done = true } else { let _ = WinApps.global_free(block) }
+            } else {
+                let _ = WinApps.global_free(block)
+            }
+        }
+    }
+    let _ = WinApps.close_clipboard()
+    done
+}
+
+// ---- open windows (`>` switcher) ----
+
+const WINDOWS_MOST: u64 = 4096u64
+
+/// EnumWindows callback: append the HWND to the count-prefixed buffer
+/// in process heap that list_windows() handed over as lParam.
+// An @c_fn may not need an @indirect extern service, so this writes
+// through std.ffi pointers under a locally provided std.Unsafe.
+@c_fn("heimdall_each_window") fn on_each_window(h: u64, found: u64) -> i32 {
+    provide { std.Unsafe } {
+        let head = std.ffi.MutPtr.from_raw<u64>(found)
+        let n: u64 = head.read()
+        if n >= WINDOWS_MOST { return 0i32 }
+        std.ffi.MutPtr.from_raw<u64>(found + 8u64 + n * 8u64).write(h)
+        head.write(n + 1u64)
+        1i32
+    }
+}
+
+fn exe_of(hwnd: u64) -> str needs { WinApps } {
+    let pid: [u32; 1] = [0u32]
+    let _ = WinApps.thread_of(hwnd, mut pid)
+    if pid[0] == 0u32 { return "" }
+    // PROCESS_QUERY_LIMITED_INFORMATION = 0x1000.
+    let process = WinApps.open_process(0x1000u32, 0i32, pid[0])
+    if process == 0u64 { return "" }
+    let units: Vec<u16> = Vec.filled(1024u64, 0u16)
+    let n: [u32; 1] = [1024u32]
+    let read = WinApps.process_image(process, 0u32, mut units.view_of_mut(), mut n)
+    let _ = WinApps.close_handle(process)
+    if read == 0i32 { "" } else { base_name(narrow(units.view_of())) }
+}
+
+/// Switchable top-level windows, front-most first: visible, titled,
+/// unowned and not cloaked (the Alt-Tab set, near enough).
+pub fn list_windows() -> Vec<WinEntry> needs { WinApps } {
+    let heap = WinApps.process_heap()
+    let at = WinApps.heap_alloc(heap, 0u32, (WINDOWS_MOST + 1u64) * 8u64)
+    if at == 0u64 { return [] }
+    let _ = WinApps.write64(at, [0u64], 8u64)
+    let _ = WinApps.enum_windows(WinApps.each_window().raw(), at)
+    let count: [u64; 1] = [0u64]
+    let _ = WinApps.read64(mut count, at, 8u64)
+    let handles: Vec<u64> = Vec.filled(count[0], 0u64)
+    if count[0] > 0u64 { let _ = WinApps.read64(mut handles.view_of_mut(), at + 8u64, count[0] * 8u64) }
+    let _ = WinApps.heap_free(heap, 0u32, at)
+    let out: Vec<WinEntry> = []
+    for hwnd in handles {
+        if WinApps.is_visible(hwnd) == 0i32 { continue }
+        if WinApps.related_window(hwnd, 4u32) != 0u64 { continue }
+        let cloaked: [i32; 1] = [0i32]
+        // DWMWA_CLOAKED = 14.
+        if WinApps.dwm_get(hwnd, 14u32, mut cloaked, 4u32) >= 0i32 && cloaked[0] != 0i32 { continue }
+        let len = WinApps.window_text_len(hwnd)
+        if len <= 0i32 { continue }
+        let cap = std.num.min(len.to_u64() + 1u64, 4096u64)
+        let units: Vec<u16> = Vec.filled(cap, 0u16)
+        if WinApps.window_text(hwnd, mut units.view_of_mut(), cap.to_i32()) <= 0i32 { continue }
+        let title = narrow(units.view_of()).trim().clone()
+        if title.len() == 0u64 { continue }
+        out.push(WinEntry { hwnd, title: move title, exe: exe_of(hwnd) })
+    }
+    out
+}
+
+/// Switch to a window: restore if minimised, then foreground it.
+pub fn activate(hwnd: u64) -> bool needs { WinApps } {
+    if hwnd == 0u64 { return false }
+    if WinApps.is_minimised(hwnd) != 0i32 { let _ = WinApps.show(hwnd, 9i32) }
+    let _ = WinApps.allow_foreground(4294967295u32)
+    let _ = WinApps.bring_to_top(hwnd)
+    WinApps.set_foreground(hwnd) != 0i32
+}
+
+// ---- icons ----
+
+/// Large shell icon (HICON) for a file path via SHGetFileInfoW, or 0.
+/// Caller owns the handle: destroy_icon() when done.
+pub fn icon_handle(path: str) -> u64 needs { WinApps } {
+    if path.trim().len() == 0u64 || is_uri(path) { return 0u64 }
+    // SHFILEINFOW is 696 bytes on x64; hIcon is its first field.
+    // SHGFI_ICON = 0x100, SHGFI_LARGEICON = 0.
+    let info: [u64; 87] = [0u64; 87]
+    if WinApps.file_info(wide(path).view_of(), 0u32, mut info, 696u32, 0x100u32) == 0u64 { 0u64 } else { info[0] }
+}
+
+/// Generic shell icon for an extension (".pdf") or folder, without a
+/// real file: SHGFI_ICON | SHGFI_USEFILEATTRIBUTES. Caller destroys.
+pub fn icon_handle_ext(ext: str, is_dir: bool) -> u64 needs { WinApps } {
+    let name = if is_dir { "folder" } else if ext.len() > 0u64 { "file.$ext" } else { "file" }
+    let attrs: u32 = if is_dir { 16u32 } else { 128u32 }
+    let info: [u64; 87] = [0u64; 87]
+    if WinApps.file_info(wide(name).view_of(), attrs, mut info, 696u32, 0x110u32) == 0u64 { 0u64 } else { info[0] }
+}
+
+pub fn destroy_icon(handle: u64) needs { WinApps } {
+    if handle != 0u64 { let _ = WinApps.destroy_icon(handle) }
+}
+
+// ---- tests (pure helpers only; WinApps needs a Windows host) ----
+
+test "win_apps: guid layout matches Windows" {
+    let g = guid("1e87508d-89c2-42f0-8a7e-645a0f50ca58")
+    assert g[0] == 0x42f089c21e87508du64 && g[1] == 0x58ca500f5a647e8au64
+}
+
+test "win_apps: launch target routing" {
+    assert launch_target("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App") == "shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
+    assert launch_target("ms-settings:bluetooth") == "ms-settings:bluetooth"
+    assert launch_target("C:\\Program Files\\app.exe") == "C:\\Program Files\\app.exe"
+    assert launch_target("shell:AppsFolder\\Some.App!Main") == "shell:AppsFolder\\Some.App!Main"
+}
+
+test "win_apps: base name and kind labels" {
+    assert base_name("C:\\Windows\\explorer.exe") == "explorer.exe"
+    assert base_name("explorer.exe") == "explorer.exe"
+    assert kind_label(.Setting) == "setting"
+}
