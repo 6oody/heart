@@ -559,7 +559,8 @@ pub struct Window {
 // Slot 11: also accept simulated keys (trial runs only); 12: hook installed,
 // 1 yes, 2 no.
 // 13: the object screen readers read, once one asked. 14: the hook's thread.
-const STATE_BYTES: u64 = 120u64
+// 15: Windows also gave us the key as a hotkey.
+const STATE_BYTES: u64 = 128u64
 
 fn wide(t: str) -> Vec<u16> { std.sys.utf8_to_utf16_nul(t) }
 
@@ -673,11 +674,11 @@ fn on_hook_thread(window: u64) -> u32 needs { WinWindow } {
     let state = WinWindow.get_window_long(window, GWLP_USERDATA).to_u64()
     let hook = WinWindow.set_hook(WH_KEYBOARD_LL, WinWindow.keyboard_hook(), WinWindow.module(0u64), 0u32)
     state_set(state, 14u64, WinWindow.current_thread_id().to_u64())
-    state_set(state, 12u64, if hook != 0u64 { 1u64 } else { 2u64 })
     // The hook never sees keys typed into a program running as administrator,
     // and Windows drops it without a word if it once answers too late. Keys it
     // does not take arrive here as an ordinary hotkey instead.
     arm(state)
+    state_set(state, 12u64, if hook != 0u64 { 1u64 } else { 2u64 })
     let msg = Msg {}
     while hook != 0u64 && WinWindow.get_message(mut msg, 0u64, 0u32, 0u32) > 0i32 {
         if msg.id == WM_HOTKEY {
@@ -702,8 +703,11 @@ const HOOK_AGAIN: u32 = 0x8010u32
 fn arm(state: u64) needs { WinWindow } {
     let _ = WinWindow.unregister_hotkey(0u64, HOTKEY_ID)
     let vk = state_get(state, 9u64).to_u32()
-    if state_get(state, 0u64) == 3u64 && vk != 0u32 { let _ = WinWindow.register_hotkey(0u64, HOTKEY_ID, MOD_NOREPEAT, vk) }
+    if state_get(state, 0u64) == 3u64 && vk != 0u32 { state_set(state, 15u64, if WinWindow.register_hotkey(0u64, HOTKEY_ID, MOD_NOREPEAT, vk) != 0i32 { 1u64 } else { 0u64 }) }
 }
+
+/// Windows accepted the key as a hotkey too (false: another program has it).
+pub fn Window.key_is_ours(w: Window) -> bool needs { WinWindow } { w.state != 0u64 && state_get(w.state, 15u64) == 1u64 }
 
 /// Install the keyboard hook again, if it is in use.
 fn renew_hook(state: u64) needs { WinWindow } {

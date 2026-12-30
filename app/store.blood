@@ -260,6 +260,8 @@ pub struct Image {
     extra: Vec<Extra> = []
     extra_by_rec: Map<u32, u64> = Map.new()
     extra_live: u64 = 0u64
+    // Places in `extra` whose file is gone, for the next new one.
+    spare: Vec<u64> = []
 }
 
 @inline fn u8_at(at: u64, i: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(at).read_at(i) }
@@ -305,7 +307,7 @@ pub fn Image.open(base: u64, size: u64) -> Option<Image> needs { std.Unsafe } {
 pub fn Image.live(m: Image) -> u64 { m.entries - m.gone_n + m.extra_live }
 
 /// Overlay size: past a point the owner should write a fresh file.
-pub fn Image.changes(m: Image) -> u64 { m.extra.len() + m.gone_n }
+pub fn Image.changes(m: Image) -> u64 { m.extra_live + m.gone_n / 8u64 }
 
 @inline fn Image.is_gone(m: Image, e: u64) -> bool {
     (m.gone[e / 64u64] >> (e % 64u64).to_u32()) & 1u64 != 0u64
@@ -337,7 +339,9 @@ fn Image.push_name(m: Image, id: u64, mut out: std.bytes.Bytes) needs { std.Unsa
 pub fn Image.remove(mut m: Image, rec: u32) needs { std.Unsafe } {
     match m.extra_by_rec.lookup(rec) {
         .Some(i) => {
-            if !m.extra[i].dead { m.extra[i].dead = true; m.extra_live -= 1u64 }
+            // Programs make and delete files all day: without reuse, every
+            // one of them would stay in memory until the next rewrite.
+            if !m.extra[i].dead { m.extra[i] = Extra { dead: true }; m.extra_live -= 1u64; m.spare.push(i) }
             let _ = m.extra_by_rec.remove(rec)
         },
         .None => {},
@@ -366,8 +370,15 @@ pub fn Image.upsert(mut m: Image, rec: u32, parent: u32, name: str, dir: bool, h
         },
     }
     m.remove(rec)
-    m.extra_by_rec.insert(rec, m.extra.len())
-    m.extra.push(Extra { rec, parent, name: name.clone(), dir, hidden })
+    let row = Extra { rec, parent, name: name.clone(), dir, hidden }
+    if m.spare.len() > 0u64 {
+        let i = m.spare.pop() catch { std.NotFound { .. } => 0u64 }
+        m.extra[i] = move row
+        m.extra_by_rec.insert(rec, i)
+    } else {
+        m.extra_by_rec.insert(rec, m.extra.len())
+        m.extra.push(move row)
+    }
     m.extra_live += 1u64
 }
 
@@ -845,5 +856,23 @@ test "store: search, filters and overlay" {
         assert m2.changes() == 0u64
         // A cut-off file is refused.
         assert Image.open(base2, again.len() - 4u64).is_none()
+    } }
+}
+
+test "files that come and go leave nothing behind" {
+    provide { std.Unsafe } { provide { Mem } {
+        let bytes = sample()
+        let .Some(m) = Image.open(Mem.address(bytes.view_of(), bytes.view_of(), 0u64), bytes.len()) else { assert false; return }
+        for i in 0u64..5000u64 {
+            m.upsert(900000u32 + (i % 7u64).to_u32(), ROOT_REC, "scratch-$i.tmp", false, false)
+            if i % 7u64 == 6u64 { for k in 0u32..7u32 { m.remove(900000u32 + k) } }
+        }
+        for k in 0u32..7u32 { m.remove(900000u32 + k) }
+        assert m.extra.len() <= 7u64
+        assert m.changes() == 0u64
+        m.upsert(900001u32, ROOT_REC, "kept-report.txt", false, false)
+        assert paths(m, "kept-report").len() == 1u64
+        assert paths(m, "scratch").len() == 0u64
+        keep(bytes)
     } }
 }

@@ -2999,7 +2999,7 @@ pub fn run() -> u8
     let with_hook = !trial || args.contains("--hook")
     if trial && with_hook { w.accept_simulated_keys() }
     let hook_ok = !with_hook || w.set_hotkey_mode(binding.0, binding.1, binding.2)
-    log_line("hotkey Home hook_ok=$hook_ok hwnd=${w.hwnd}")
+    log_line("hotkey Home hook_ok=$hook_ok hotkey_ok=${w.key_is_ours()} hwnd=${w.hwnd}")
     if !hook_ok {
         l.status = "Home hotkey unavailable (hook failed?)"
     }

@@ -1043,7 +1043,7 @@ fn serve(folder: str, name: str, stop: u64) -> bool needs { WinIndex, std.Unsafe
                     }
                     disks[i].built_at = WinIndex.ticks()
                     service_log("${d.root} indexed again: ${disks[i].image.live()} files")
-                } else if quiet && d.image.changes() > (if testing { 0u64 } else { 100000u64 }) {
+                } else if quiet && d.image.changes() > (if testing { 0u64 } else { 25000u64 }) {
                     if rewrite(d, mut sv, disks) { let _ = disks[i].adopt() }
                     let _ = std.mem.trim_heap()
                 }

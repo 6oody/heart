@@ -57,7 +57,10 @@ Stop-Process -Id $p.Id; Start-Sleep 1
 
 # An administrator program in front hides keys from ordinary programs' hooks.
 Start-Trial -Medium
+[Windows.Forms.Application]::DoEvents(); $r=OpenClose 'ordinary'; "      ordinary rights, nothing in front: $r window=$h alive=$(-not $p.HasExited)"
+Get-Content $log -Tail 6 | ForEach-Object { "      $_" }
 $f=Form 'Administrator program' $false
 $r=OpenClose 'admin'; Check 'Home over an administrator program' ($r -like 'opened=True front=True closed=True*') $r; $f.Close()
+Get-Content $log -Tail 4 | ForEach-Object { "      $_" }
 Stop-Process -Id $p.Id
 "$script:bad failed"; if($script:bad){ exit 1 }
