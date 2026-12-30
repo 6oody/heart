@@ -778,14 +778,15 @@ fn rewrite(d: Disk, mut sv: Server, disks: Vec<Disk>) -> bool needs { WinIndex, 
 
 /// Apply journal records since the last call. False when the journal no
 /// longer reaches back that far (the drive must be indexed again).
-// One record of the file table, mended; None when it is not in use any more.
+// One record of the file table, mended: empty when it is not in use any more,
+// None when Windows does not answer.
 fn file_record(volume: u64, rec: u64) -> Option<Vec<u8>> needs { WinIndex } {
     let input: Vec<u8> = Vec.filled(8u64, 0u8)
     put_u64(mut input.view_of_mut(), 0u64, rec)
     let out: Vec<u8> = Vec.filled(4200u64, 0u8)
-    let got = ioctl(volume, FSCTL_GET_NTFS_FILE_RECORD, input.view_of(), mut out.view_of_mut()) ?? 0u64
+    let got = ioctl(volume, FSCTL_GET_NTFS_FILE_RECORD, input.view_of(), mut out.view_of_mut()) ?? return .None
     // Windows answers with the nearest used record below a free one.
-    if got < 60u64 || u64_at(out.view_of(), 0u64) & 0xffffffffffffu64 != rec { return .None }
+    if got < 60u64 || (u64_at(out.view_of(), 0u64) & 0xffffffffffffu64) != rec { return .Some([]) }
     let n = std.num.min(u32_at(out.view_of(), 8u64).to_u64(), got - 12u64)
     let b: Vec<u8> = out.view_of()[12u64..12u64 + n].to_vec()
     // Windows has usually mended it already; then this changes nothing.
@@ -796,7 +797,8 @@ fn file_record(volume: u64, rec: u64) -> Option<Vec<u8>> needs { WinIndex } {
 // All names of a file: empty when it is gone, None when they cannot be told.
 fn file_names(volume: u64, rec: u32) -> Option<Vec<(u32, str)>> needs { WinIndex } {
     let names: Vec<(u32, str)> = []
-    let .Some(own) = file_record(volume, rec.to_u64()) else { return .Some(names) }
+    let .Some(own) = file_record(volume, rec.to_u64()) else { return .None }
+    if own.len() == 0u64 { return .Some(names) }
     let parts: Vec<Vec<u8>> = []
     let list = heimdall_blood.mft.attribute_list(own.view_of())
     match list.0 {
@@ -845,7 +847,9 @@ fn Disk.follow(mut d: Disk) -> bool needs { WinIndex, std.Unsafe } {
                         // The journal names one link; the file's record has all.
                         let had = if dir { 1u64 } else { d.image.names_of(r.rec).len() }
                         if !dir && (had > 1u64 || r.reason & USN_REASON_HARD_LINK_CHANGE != 0u32) {
-                            match file_names(d.handle, r.rec) {
+                            let all = file_names(d.handle, r.rec)
+                            service_log("links: reason=${r.reason} had=$had now=${match all { .Some(x) => x.len().to_i64(), .None => -1i64 }} error=${WinIndex.last_error()}")
+                            match all {
                                 .Some(names) => if names.len() == 0u64 { d.image.remove(r.rec) } else { d.image.set_names(r.rec, names, dir, hidden) },
                                 .None => if !d.image.names_of(r.rec).contains((r.parent, r.name.clone())) { d.image.add_name(r.rec, r.parent, r.name, dir, hidden) },
                             }
