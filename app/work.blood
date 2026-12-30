@@ -207,7 +207,7 @@ fn work(window: u64, job: u32, w: u64, data: str)
             give(window, GOT_RUN, w, std.bytes.of_str(if ok { "" } else { f[1u64] }).view_of())
         }
     } else if job == JOB_UPDATE_CHECK {
-        let json = heimdall_blood.win_sys.github_latest_release_json() ?? ""
+        let json = heimdall_blood.win_sys.latest_release() ?? ""
         give(window, GOT_RELEASE, w, std.bytes.of_str(json).view_of())
     } else if job == JOB_UPDATE_GET {
         // "url\nsize\nsha256\nexe path"

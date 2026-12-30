@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.3
+
+- **Actions for any result.** Right-click it, or press the menu key, Shift + F10 or Ctrl + Space: open,
+  show in Explorer, copy the path or name, run as administrator, properties, remove from recents. Type to
+  filter; Esc goes back to where you were.
+- **Update checks no longer use GitHub's API**, which allows 60 requests an hour per address and could
+  leave people on a shared connection without updates.
+
 ## 0.3.2
 
 - **Setup.** Download `Heart-Setup.exe` and open it: Heart installs for your account, without

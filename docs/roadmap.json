@@ -12,10 +12,6 @@
   "body": "`أحمد`, `احمد` and `إحمد` should find each other, as should ة/ه, ى/ي, with or without diacritics and tatweel."
  },
  {
-  "title": "Actions menu for a result",
-  "body": "Right click, or a key, on a result: open, show in Explorer, copy path, copy file, open with, run as administrator, delete. Raycast and Flow Launcher have this; Heart has only shortcuts."
- },
- {
   "title": "Screen reader support",
   "body": "The panel is one drawn surface, so Narrator and NVDA read nothing. Expose the field, the list and the selected row through UI Automation."
  },

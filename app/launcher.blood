@@ -60,6 +60,7 @@ const VK_DELETE: u32 = 46u32
 const VK_CONTROL: u32 = 17u32
 const VK_A: u32 = 65u32
 const VK_C: u32 = 67u32
+const VK_APPS: u32 = 93u32
 const VK_J: u32 = 74u32
 const VK_K: u32 = 75u32
 const VK_V: u32 = 86u32
@@ -163,6 +164,9 @@ struct State {
     quiet: bool = false
     // Settings page instead of results.
     page: bool = false
+    // Actions for one result: the result, and where the list was before.
+    target: Option<Row> = .None
+    before: str = ""
     login: bool = false
     update: heimdall_blood.prefs.Release = heimdall_blood.prefs.Release {}
     updating: bool = false
@@ -760,7 +764,10 @@ priv fn refresh_now(mut l: State, ask: bool)
         heimdall_blood.work.Threads,
     }
 {
-    if l.page { settings_rows(mut l); return }
+    if l.page {
+        if l.target.is_some() { action_rows(mut l) } else { settings_rows(mut l) }
+        return
+    }
     let q = l.query.trim().clone()
     if q.starts_with(">") {
         refresh(mut l, [], heimdall_blood.win_apps.list_windows(), [])
@@ -969,8 +976,100 @@ priv fn settings_rows(mut l: State) {
     show_rows(mut l, rows)
 }
 
+// ---- actions for a result ----
+
+// What can be done with a row, as (title, id, glyph). Order = usefulness.
+priv fn actions_for(row: Row) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [(verb_display(row), "open")]
+    let path = row.payload.contains(":\\")
+    if (row.kind == .App || row.kind == .File) && path {
+        out.push(("Show in Explorer", "reveal"))
+        out.push(("Copy Path", "copy-path"))
+        out.push(("Copy Name", "copy-name"))
+        if row.kind == .App || row.label == "EXE" || row.label == "BAT" || row.label == "CMD" || row.label == "MSI" || row.label == "LNK" {
+            out.push(("Run as Administrator", "admin"))
+        }
+        out.push(("Properties", "properties"))
+    } else if row.kind != .Window {
+        out.push(("Copy Name", "copy-name"))
+    }
+    if row.recent { out.push(("Remove from Recents", "forget")) }
+    out
+}
+
+priv fn open_actions(mut l: State) -> Outcome {
+    if l.page || !list_open(l) || l.selected >= l.rows.len() { return .Stay }
+    l.target = .Some(l.rows[l.selected].clone())
+    l.before = l.query.clone()
+    l.page = true
+    l.preview = false
+    set_query(mut l, "")
+    .Refresh
+}
+
+// Back to the results the actions were opened from.
+priv fn close_page(mut l: State) -> Outcome {
+    let back = if l.target.is_some() { l.before.clone() } else { "" }
+    let keep = match l.target { .Some(row) => row.payload.clone(), .None => "" }
+    l.page = false
+    l.target = .None
+    set_query(mut l, back)
+    if back.len() == 0u64 && keep.len() > 0u64 { l.expanded = true }
+    // show_rows keeps the row whose payload is selected.
+    if keep.len() > 0u64 { l.rows = [Row { payload: keep }]; l.selected = 0u64; l.chose = true }
+    .Refresh
+}
+
+priv fn action_rows(mut l: State) {
+    let row = match l.target { .Some(r) => r.clone(), .None => return }
+    let tokens = heimdall_blood.query.parse(l.query, 0u64).tokens
+    let rows: Vec<Row> = []
+    for a in actions_for(row) {
+        if !name_matches(tokens, heimdall_blood.query.fold(a.0)) { continue }
+        rows.push(Row { title: a.0.clone(), payload: a.1.clone(), kind: .Option, label: "action", section: clip(row.title, 60u64) })
+    }
+    show_rows(mut l, rows)
+}
+
+priv fn run_action(mut l: State, id: str) -> Outcome
+    needs {
+        heimdall_blood.win_apps.WinApps,
+        heimdall_blood.win_index.WinIndex,
+        heimdall_blood.win_sys.WinSys,
+        heimdall_blood.work.Threads,
+        std.sys.Fs,
+    }
+{
+    let row = match l.target { .Some(r) => r.clone(), .None => return .Stay }
+    match id {
+        "copy-path" => return copy_text_row(mut l, row.payload),
+        "copy-name" => return copy_text_row(mut l, row.title),
+        "forget" => {
+            let kept: Vec<heimdall_blood.prefs.Recent> = []
+            for r in l.recents { if r.path != row.payload { kept.push(r.clone()) } }
+            l.recents = kept
+            save_recents(l)
+            return close_page(mut l)
+        },
+        _ => {},
+    }
+    let mode: EnterMode = match id { "reveal" => .Reveal, "admin" => .Admin, "properties" => .Properties, _ => .Open }
+    // Run it as if chosen in the results.
+    l.page = false
+    l.target = .None
+    set_query(mut l, l.before.clone())
+    act_on(mut l, row, mode)
+}
+
+priv fn copy_text_row(mut l: State, text: str) -> Outcome needs { heimdall_blood.win_apps.WinApps } {
+    if heimdall_blood.win_apps.copy_text(text) { return .Hide }
+    l.status = "Could not copy to the clipboard"
+    .Stay
+}
+
 priv fn open_settings(mut l: State) -> Outcome needs { heimdall_blood.win_sys.WinSys, heimdall_blood.win_index.WinIndex } {
     l.page = true
+    l.target = .None
     l.preview = false
     l.login = heimdall_blood.win_sys.autostart_enabled()
     match heimdall_blood.win_index.pipe_status() {
@@ -1122,7 +1221,8 @@ priv fn on_work(mut w: heimdall_blood.win_window.Window, mut l: State, what: u32
     } else if what == heimdall_blood.work.GOT_RELEASE {
         let text = std.text.from_utf8(data) catch { std.Malformed { .. } => "" }
         let asked = tag == 1u64
-        match heimdall_blood.prefs.parse_release(text) {
+        let found = if text.starts_with("{") { heimdall_blood.prefs.parse_release(text) } else { heimdall_blood.prefs.parse_latest(text) }
+        match move found {
             .Some(found) => {
                 if heimdall_blood.prefs.newer(found.version, heimdall_blood.prefs.VERSION) {
                     l.update = found
@@ -1132,7 +1232,7 @@ priv fn on_work(mut w: heimdall_blood.win_window.Window, mut l: State, what: u32
             },
             .None => if asked { l.status = if text.len() > 0u64 { "No update found" } else { "Could not reach GitHub" } },
         }
-        if l.page { l.chose = true; settings_rows(mut l) }
+        if l.page && l.target.is_none() { l.chose = true; settings_rows(mut l) }
     } else if what == heimdall_blood.work.GOT_UPDATE {
         l.updating = false
         let problem = std.text.from_utf8(data) catch { std.Malformed { .. } => "unknown error" }
@@ -1142,7 +1242,7 @@ priv fn on_work(mut w: heimdall_blood.win_window.Window, mut l: State, what: u32
         } else {
             l.status = "Update stopped: $problem"
         }
-        if l.page { l.chose = true; settings_rows(mut l) }
+        if l.page && l.target.is_none() { l.chose = true; settings_rows(mut l) }
     }
     .Stay
 }
@@ -1207,8 +1307,19 @@ priv fn activate(mut l: State, mode: EnterMode) -> Outcome
 {
     if !list_open(l) { return .Stay }
     let row = l.rows[l.selected].clone()
+    act_on(mut l, row, mode)
+}
 
-    if row.kind == .Option { return change_option(mut l, row.payload) }
+priv fn act_on(mut l: State, row: Row, mode: EnterMode) -> Outcome
+    needs {
+        heimdall_blood.win_apps.WinApps,
+        heimdall_blood.win_index.WinIndex,
+        heimdall_blood.work.Threads,
+        heimdall_blood.win_sys.WinSys,
+        std.sys.Fs,
+    }
+{
+    if row.kind == .Option { return if l.target.is_some() { run_action(mut l, row.payload) } else { change_option(mut l, row.payload) } }
 
     if row.kind == .Window {
         if heimdall_blood.win_apps.activate(row.hwnd) { return .Hide }
@@ -1286,9 +1397,7 @@ priv fn on_key(mut l: State, key: heimdall_blood.win_window.KeyEvent) -> Outcome
     let code = key.code
     if code == VK_ESCAPE {
         if !l.page { return .Hide }
-        l.page = false
-        set_query(mut l, "")
-        return .Refresh
+        return close_page(mut l)
     }
     if code == VK_RETURN {
         let mode: EnterMode = if ctrl && shift {
@@ -1306,6 +1415,9 @@ priv fn on_key(mut l: State, key: heimdall_blood.win_window.KeyEvent) -> Outcome
         l.field.erase(true, ctrl)
         return sync(mut l)
     }
+    // Ctrl+K stays "up" in the list (as before); the menu key, Shift+F10 and
+    // Ctrl+Space open the actions.
+    if code == VK_APPS || (shift && code == 121u32) || (ctrl && code == VK_SPACE) { return open_actions(mut l) }
     if code == VK_CONTROL { l.show_path = true; return .Stay }
     if !list_open(l) && l.rows.len() > 0u64 && (code == VK_DOWN || code == VK_NEXT) {
         l.expanded = true
@@ -1465,6 +1577,13 @@ priv fn row_glyph(row: Row) -> str {
             "updates" | "check-updates" | "update" => "\u{E895}",
             "hotkey" => "\u{E765}",
             "config" => "\u{E7C3}",
+            "open" => "\u{E8E5}",
+            "reveal" => "\u{E838}",
+            "copy-path" => "\u{E8C8}",
+            "copy-name" => "\u{E8AC}",
+            "admin" => "\u{E7EF}",
+            "properties" => "\u{E946}",
+            "forget" => "\u{E74D}",
             _ => "\u{E711}",
         },
         .Window => "\u{E737}",
@@ -1842,7 +1961,7 @@ priv fn render(mut w: heimdall_blood.win_window.Window, mut l: State)
     // Search bar: magnifier, query (or placeholder), completion, caret.
     let bar_mid = m + scaled(dpi, HEADER_H / 2i32)
     w.set_font(font_px(dpi, 23000i32), 400i32, "icons")
-    let lens = if l.page { "\u{E713}" } else { "\u{E721}" }
+    let lens = if l.target.is_some() { "\u{E945}" } else if l.page { "\u{E713}" } else { "\u{E721}" }
     let gs = w.measure_text(lens)
     w.draw_text(left + scaled(dpi, 1i32), bar_mid - gs.1 / 2i32, lens, sub)
     let bar = bar_of(mut w, l)
@@ -1854,7 +1973,7 @@ priv fn render(mut w: heimdall_blood.win_window.Window, mut l: State)
         w.draw_rect(x0, m + scaled(dpi, 15i32), x1 - x0, scaled(dpi, 30i32), blend_over(l.accent, panel, 300i32))
     }
     if l.field.text.len() == 0u64 {
-        draw_mid(mut w, query_x, bar_mid, if l.page { "Heart Settings" } else { "Spotlight Search" }, faint)
+        draw_mid(mut w, query_x, bar_mid, if l.target.is_some() { "Actions" } else if l.page { "Heart Settings" } else { "Spotlight Search" }, faint)
     } else {
         draw_mid(mut w, query_x, bar_mid, bar.text, text)
     }
@@ -1972,6 +2091,7 @@ priv fn show_window(mut w: heimdall_blood.win_window.Window, mut l: State)
     w.center_on_cursor_monitor()
     l.now = heimdall_blood.win_index.unix_now()
     l.page = false
+    l.target = .None
     l.preview = false
     l.shown_for = ""
     l.chose = false
@@ -2860,6 +2980,11 @@ pub fn run() -> u8
             .MouseDown(button, mx, y) => {
                 if l.visible && button == 0u32 && !inside_panel(l, w.dpi, mx, y) {
                     hide_window(mut w, mut l)
+                } else if l.visible && button == 1u32 && !l.page {
+                    match row_at(l, w.dpi, mx, y) {
+                        .Some(idx) => { l.selected = idx; outcome = open_actions(mut l); dirty = true },
+                        .None => {},
+                    }
                 } else if l.visible && button == 0u32 {
                     match row_at(l, w.dpi, mx, y) {
                         .Some(idx) => {
@@ -2989,6 +3114,37 @@ test "launcher settings page and recents" {
     refresh_synthetic(mut l)
     assert l.rows[0u64].section == "Recents" && l.rows[0u64].kind == .File
     assert l.rows[1u64].section == "Applications"
+}
+
+test "launcher actions for a result" {
+    let l = synthetic_state()
+    l.query = "report"
+    l.field.set("report")
+    refresh_synthetic(mut l)
+    let at: u64 = 0u64
+    while l.rows[at].title != "report.pdf" { at += 1u64 }
+    l.selected = at
+    let picked = l.rows[at].clone()
+    assert open_actions(mut l) == .Refresh
+    action_rows(mut l)
+    assert l.page && list_open(l) && l.query == ""
+    assert l.rows[0u64].payload == "open" && l.rows[0u64].section == "report.pdf"
+    for r in l.rows { assert r.payload != "admin" }
+    set_query(mut l, "path")
+    action_rows(mut l)
+    assert l.rows.len() == 1u64 && l.rows[0u64].payload == "copy-path"
+    // Back: same query, same row.
+    assert close_page(mut l) == .Refresh
+    assert !l.page && l.query == "report"
+    refresh_synthetic(mut l)
+    assert l.rows[l.selected].payload == picked.payload
+    // Programs can run as administrator; packaged apps have no path to show.
+    let app = Row { title: "Zen", kind: .App, payload: "H:\\zen\\zen.exe" }
+    let ids: Vec<str> = []
+    for a in actions_for(app) { ids.push(a.1.clone()) }
+    assert ids.contains("admin") && ids.contains("reveal")
+    let store = Row { title: "Calculator", kind: .App, payload: "Microsoft.Calc!App" }
+    assert actions_for(store).len() == 2u64
 }
 
 test "launcher keeps a chosen row when a late answer arrives" {

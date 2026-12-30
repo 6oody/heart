@@ -564,6 +564,15 @@ priv fn fetch_body(request: u64, headers: Vec<u16>, most: u64) -> Option<Vec<u8>
     .Some(std.bytes.Bytes.into_vec(move out))
 }
 
+/// latest.txt of the newest release (see prefs.parse_latest), else the API's
+/// JSON for releases that have none.
+pub fn latest_release() -> Option<str> needs { WinSys } {
+    match https_get_text("github.com", "/6oody/heart/releases/latest/download/latest.txt") {
+        .Some(text) => .Some(text),
+        .None => github_latest_release_json(),
+    }
+}
+
 // Raw releases/latest JSON; tag/asset parsing lives with the updater.
 pub fn github_latest_release_json() -> Option<str> needs { WinSys } {
     https_get_text("api.github.com", "/repos/6oody/heart/releases/latest")

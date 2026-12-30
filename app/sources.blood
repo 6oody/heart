@@ -169,6 +169,7 @@ pub fn help_tips() -> Vec<Row> {
     add_tip(mut rows, "report -in:node_modules", "Files: exclude a folder, path or drive")
     add_tip(mut rows, "size:>100mb", "Files: size filter (size:<1mb, units k m g t)")
     add_tip(mut rows, "mod:week", "Files: modified today yesterday week month year, or 3d 12h 2w")
+    add_tip(mut rows, "report", "Right-click a result (or Ctrl+Space) for copy path, show in Explorer and more")
     add_tip(mut rows, "bluetooth", "Windows Settings and Control Panel by name (try: power options)")
     add_tip(mut rows, "2^10 * 3", "Calculator: + - * / % ^, sqrt sin cos ln log pi e — Enter copies")
     add_tip(mut rows, "b64 hello", "Base64 encode (b64d decodes) — Enter copies")

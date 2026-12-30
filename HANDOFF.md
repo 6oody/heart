@@ -20,6 +20,7 @@ liquid-glass technique, the lightest and fastest build, and **Home as the hotkey
 |---|---|
 | `app/launcher.blood` | State, ranking, sections, keys, drawing, settings page, main loop |
 | `app/work.blood` | Background threads: file search; icons and previews; app list and updates |
+| `app/setup.blood` | Setup and uninstall for the current user |
 | `app/prefs.blood` | Settings, recent items, version compare, release parsing, text field (pure) |
 | `app/store.blood` | The file index: image format, search, overlay of changes |
 | `app/mft.blood` | Decodes raw NTFS file-table records (pure) |
@@ -72,9 +73,19 @@ it with `schtasks /run /tn HeartLaunch`. After a change to the service, also run
   them over the real glass. The selected row is drawn on flat accent and rounded in the shader.
 - **Memory.** Surfaces are freed on hide; the D3D device goes after 5 minutes hidden (about 190 ms to make
   again).
-- **Updates.** `releases/latest` of 6oody/heart, asset `heart.exe`. GitHub's `digest` (SHA-256) must match
-  and the download must pass `selftest`; then the running exe is renamed and the new one started. A
-  release therefore needs a version above `prefs.VERSION` and an asset named exactly `heart.exe`.
+- **Updates.** `latest.txt` of the newest release gives version, size and SHA-256 (0.3.2 and earlier read the
+  API instead, so releases keep the asset name `heart.exe`). The download must match, come from this
+  repository's releases and pass `selftest`; then the running exe is renamed and the new one started. A
+  release therefore needs a version above `prefs.VERSION`.
+- **Setup.** `Heart-Setup.exe` is `heart.exe` under another name. It installs to
+  `%LOCALAPPDATA%\Programs\Heart`. A running or just starting Heart is found by window and by mutex.
+- **Launching.** Programs start on a worker thread after the panel gave up the foreground on purpose
+  (`tools/launch.ps1` checks that they come to the front).
+- **Releases.** Raise `prefs.VERSION` and `package.blood`, add a CHANGELOG section, push, wait for a green
+  run on `main`, then push the tag `vX.Y.Z`. GitHub builds, tests, installs, uses and uninstalls it
+  (`tools/e2e.ps1`) and publishes only if all of that passes. `docs/roadmap.json` creates the issues.
+- **Testing inside packaged apps.** A shell inside an MSIX app (such as Claude) sees a private copy of
+  `%APPDATA%`; Heart started from there does not touch the real one.
 
 ## State on the owner's PC (30 Dec 2026)
 
@@ -87,6 +98,6 @@ it with `schtasks /run /tn HeartLaunch`. After a change to the service, also run
 
 ## Open
 
-- Right-click menu, pins, drag-out, path browsing, an installer and code signing.
+- See the GitHub issues labelled `roadmap`; most important first in `docs/roadmap.json`.
 - `prefs.VERSION` and the version in `package.blood` are raised by hand for each release.
 - A self-update replaces the launcher only; the service exe is updated by running File Search setup again.

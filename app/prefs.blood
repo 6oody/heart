@@ -3,7 +3,7 @@ namespace heimdall_blood.prefs
 // Settings, recent items and version numbers: plain text in, values out.
 // Reading and writing the files is the caller's job.
 
-pub const VERSION: str = "0.3.2"
+pub const VERSION: str = "0.3.3"
 
 @derive(Copy, Eq) pub enum Theme { Auto, Light, Dark }
 
@@ -131,6 +131,24 @@ pub struct Release {
     pub size: u64 = 0u64
     // Lowercase hex, "" when GitHub gave none.
     pub sha256: str = ""
+}
+
+/// latest.txt of a release: version, size and SHA-256 of heart.exe, one per
+/// line. A plain download, so GitHub's hourly API limit does not apply.
+pub fn parse_latest(text: str) -> Option<Release> {
+    let f = text.trim().lines()
+    if f.len() != 3u64 { return .None }
+    let version = f[0u64].trim().clone()
+    let sha256 = f[2u64].trim().clone()
+    if number(f[1u64].trim()) == 0u64 || sha256.len() != 64u64 || !newer(version, "0.0.0") { return .None }
+    for i in 0u64..version.len() {
+        let c = version.byte(i)
+        if c != 46u8 && (c < 48u8 || c > 57u8) { return .None }
+    }
+    .Some(Release {
+        url: "https://github.com/6oody/heart/releases/download/v$version/heart.exe",
+        size: number(f[1u64].trim()), version, sha256,
+    })
 }
 
 /// The heart.exe of a GitHub "latest release" answer.
@@ -277,6 +295,17 @@ test "versions and releases" {
         .None => assert false,
     }
     assert parse_release("{}").is_none()
+}
+
+test "latest.txt" {
+    let sum = "a6c703f660fb3623c7b66d5c11a58eae7f2f61e59e08160f3711cea17b1be0af"
+    match parse_latest("0.4.0\n1234\n$sum\n") {
+        .Some(r) => assert r.version == "0.4.0" && r.size == 1234u64 && r.sha256 == sum && r.url.ends_with("/v0.4.0/heart.exe"),
+        .None => assert false,
+    }
+    assert parse_latest("Not Found").is_none()
+    assert parse_latest("0.4.0/../../evil\n12\n$sum").is_none()
+    assert parse_latest("0.4.0\n0\n$sum").is_none()
 }
 
 test "field editing" {

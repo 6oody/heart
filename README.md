@@ -27,6 +27,7 @@ liquid-glass panel that floats over your desktop.
 | Down on an empty bar | Recent items and all apps |
 | Tab or Right | Take the suggested rest of the name |
 | Shift + Space | Preview beside the list |
+| Right click, menu key or Ctrl + Space | Actions for the result |
 | Ctrl (held) | Show full paths |
 | Enter, Ctrl + Enter, Ctrl + Shift + Enter | Open, show in Explorer, run as administrator |
 | Ctrl + C | Copy the selected text, or the result's path |
