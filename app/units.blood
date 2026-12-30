@@ -1,0 +1,217 @@
+namespace heimdall_blood.units
+
+// Unit conversion as people type it: "10 km in miles", "72f to c", "5'11 in cm"
+// is not understood, "5.9 ft in cm" is. A few everyday units convert without
+// saying to what ("80 kg"). Arabic digits, unit names and "إلى" work too.
+// Nothing here needs the network, so there are no currencies.
+
+// Kind, factor to the kind's base unit, shown name, then every spelling.
+// Temperatures have kind "t" and are handled apart.
+fn table() -> Vec<(str, f64, str, str)> {
+    [
+        ("l", 1.0, "m", "m meter meters metre metres متر امتار أمتار"),
+        ("l", 1000.0, "km", "km kms kilometer kilometers kilometre kilometres كم كيلومتر"),
+        ("l", 0.01, "cm", "cm centimeter centimeters centimetre centimetres سم سنتيمتر سنتي"),
+        ("l", 0.001, "mm", "mm millimeter millimeters millimetre millimetres مم مليمتر"),
+        ("l", 1609.344, "mi", "mi mile miles ميل اميال أميال"),
+        ("l", 0.9144, "yd", "yd yard yards ياردة"),
+        ("l", 0.3048, "ft", "ft foot feet قدم اقدام أقدام"),
+        ("l", 0.0254, "in", "in inch inches بوصة بوصه انش إنش"),
+        ("l", 1852.0, "nmi", "nmi"),
+        ("w", 1.0, "g", "g gram grams جم جرام غرام"),
+        ("w", 1000.0, "kg", "kg kgs kilo kilos kilogram kilograms كجم كيلو كيلوجرام كغ"),
+        ("w", 0.001, "mg", "mg milligram milligrams مجم مليجرام"),
+        ("w", 453.59237, "lb", "lb lbs pound pounds رطل باوند"),
+        ("w", 28.349523125, "oz", "oz ounce ounces اونصة أونصة"),
+        ("w", 6350.29318, "st", "stone stones"),
+        ("w", 1000000.0, "t", "ton tons tonne tonnes طن"),
+        ("v", 1.0, "L", "l liter liters litre litres لتر"),
+        ("v", 0.001, "ml", "ml milliliter milliliters millilitre millilitres مل"),
+        ("v", 3.785411784, "gal", "gal gallon gallons جالون"),
+        ("v", 0.2365882365, "cups", "cup cups كوب"),
+        ("v", 0.0295735295625, "fl oz", "floz"),
+        ("s", 1.0, "m/s", "m/s mps"),
+        ("s", 0.2777777777777778, "km/h", "km/h kmh kph كم/س"),
+        ("s", 0.44704, "mph", "mph"),
+        ("s", 0.5144444444444445, "knots", "kn knot knots عقدة"),
+        ("c", 1.0, "seconds", "s sec secs second seconds ثانية ثواني"),
+        ("c", 60.0, "minutes", "min mins minute minutes دقيقة دقائق"),
+        ("c", 3600.0, "hours", "h hr hrs hour hours ساعة ساعات"),
+        ("c", 86400.0, "days", "d day days يوم ايام أيام"),
+        ("c", 604800.0, "weeks", "wk week weeks اسبوع أسبوع اسابيع أسابيع"),
+        ("c", 31557600.0, "years", "yr year years سنة سنوات"),
+        ("d", 1.0, "bytes", "b byte bytes بايت"),
+        ("d", 1000.0, "KB", "kb"),
+        ("d", 1000000.0, "MB", "mb ميجا"),
+        ("d", 1000000000.0, "GB", "gb جيجا"),
+        ("d", 1000000000000.0, "TB", "tb تيرا"),
+        ("d", 1024.0, "KiB", "kib"),
+        ("d", 1048576.0, "MiB", "mib"),
+        ("d", 1073741824.0, "GiB", "gib"),
+        ("d", 1099511627776.0, "TiB", "tib"),
+        ("a", 1.0, "m²", "m2 m² sqm"),
+        ("a", 0.09290304, "ft²", "ft2 ft² sqft"),
+        ("a", 4200.833, "feddan", "feddan feddans فدان"),
+        ("a", 4046.8564224, "acres", "acre acres"),
+        ("a", 10000.0, "ha", "ha hectare hectares هكتار"),
+        ("t", 1.0, "°C", "c °c celsius centigrade مئوية"),
+        ("t", 2.0, "°F", "f °f fahrenheit فهرنهايت"),
+        ("t", 3.0, "K", "k kelvin كلفن"),
+    ]
+}
+
+// "80 kg" alone says what the other side of the world would read.
+fn partner(name: str) -> str {
+    for p in [("km", "mi"), ("mi", "km"), ("kg", "lb"), ("lb", "kg"), ("cm", "in"), ("ft", "m"), ("°C", "°F"), ("°F", "°C"), ("mph", "km/h"), ("km/h", "mph"), ("oz", "g"), ("gal", "L")] {
+        if p.0 == name { return p.1.clone() }
+    }
+    ""
+}
+
+fn find(word: str, strict: bool) -> Option<(str, f64, str)> {
+    if word.len() == 0u64 { return .None }
+    for u in table() {
+        for w in u.3.split(" ") {
+            if w == word {
+                // Single letters are too ordinary to convert without being asked.
+                if strict && (word.len() < 2u64 || word == "in") { return .None }
+                return .Some((u.0.clone(), u.1, u.2.clone()))
+            }
+        }
+    }
+    .None
+}
+
+fn from_base(v: f64, unit: f64) -> f64 {
+    if unit == 1.0 { v } else if unit == 2.0 { v * 1.8 + 32.0 } else { v + 273.15 }
+}
+
+fn to_celsius(v: f64, unit: f64) -> f64 {
+    if unit == 1.0 { v } else if unit == 2.0 { (v - 32.0) / 1.8 } else { v - 273.15 }
+}
+
+/// Six significant digits, no trailing zeros, thousands apart.
+pub fn show(v: f64) -> str {
+    if v == 0.0 { return "0" }
+    let minus = v < 0.0
+    let x = if minus { 0.0 - v } else { v }
+    if x >= 1.0e15 || x < 0.000001 { return "$v" }
+    let places: u64 = 0u64
+    let scale: f64 = 1.0
+    while x * scale < 100000.0 && places < 11u64 { scale = scale * 10.0; places += 1u64 }
+    let n = (x * scale + 0.5).to_u64()
+    let one = scale.to_u64()
+    let whole = "${n / one}"
+    let out = std.bytes.Bytes.new()
+    if minus { out.push_str("-") }
+    for i in 0u64..whole.len() {
+        if i > 0u64 && (whole.len() - i) % 3u64 == 0u64 { out.push_byte(44u8) }
+        out.push_byte(whole.byte(i))
+    }
+    let rest = n % one
+    if rest > 0u64 {
+        let tail = "$rest"
+        while tail.len() < places { tail = "0$tail" }
+        while tail.ends_with("0") { tail = tail[0u64..tail.len() - 1u64].clone() }
+        out.push_byte(46u8)
+        out.push_str(tail)
+    }
+    out.to_str() ?? ""
+}
+
+// Arabic digits and separators as ASCII, letters lower case, spaces single.
+fn plain(q: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < q.len() {
+        let c = q.byte(i)
+        let d = if i + 1u64 < q.len() { q.byte(i + 1u64) } else { 0u8 }
+        i += 1u64
+        // U+0660 to U+0669 are D9 A0 to A9, U+06F0 to U+06F9 DB B0 to B9.
+        if c == 0xD9u8 && d >= 0xA0u8 && d <= 0xA9u8 { out.push_byte(d - 0xA0u8 + 48u8); i += 1u64 }
+        else if c == 0xDBu8 && d >= 0xB0u8 && d <= 0xB9u8 { out.push_byte(d - 0xB0u8 + 48u8); i += 1u64 }
+        // Arabic decimal point; thousands separators are dropped.
+        else if c == 0xD9u8 && d == 0xABu8 { out.push_byte(46u8); i += 1u64 }
+        else if c == 0xD9u8 && d == 0xACu8 { i += 1u64 }
+        else if c == 44u8 {}
+        else if c >= 65u8 && c <= 90u8 { out.push_byte(c + 32u8) }
+        else { out.push_byte(c) }
+    }
+    (out.to_str() ?? "").trim().clone()
+}
+
+fn is_to(w: str) -> bool {
+    for x in ["in", "to", "as", "=", "->", "إلى", "الى", "الي", "في", "ب"] { if x == w { return true } }
+    false
+}
+
+fn number(t: str) -> Option<f64> {
+    if t.len() == 0u64 || t.len() > 18u64 { return .None }
+    let v: f64 = 0.0
+    let part: f64 = 0.0
+    let digits: u64 = 0u64
+    let i: u64 = 0u64
+    let minus = t.byte(0u64) == 45u8
+    if minus { i = 1u64 }
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == 46u8 && part == 0.0 { part = 1.0 }
+        else if c >= 48u8 && c <= 57u8 {
+            digits += 1u64
+            let d = (c - 48u8).to_f64()
+            if part > 0.0 { part = part / 10.0; v += d * part } else { v = v * 10.0 + d }
+        } else { return .None }
+        i += 1u64
+    }
+    if digits == 0u64 { return .None }
+    .Some(if minus { 0.0 - v } else { v })
+}
+
+/// ("6.21371 mi", "10 km") for "10 km in miles"; None when it is no conversion.
+pub fn convert(q: str) -> Option<(str, str)> {
+    if q.len() < 3u64 || q.len() > 60u64 { return .None }
+    let t = plain(q)
+    // The number, then everything after it.
+    let n: u64 = 0u64
+    while n < t.len() && ((t.byte(n) >= 48u8 && t.byte(n) <= 57u8) || t.byte(n) == 46u8 || (n == 0u64 && t.byte(n) == 45u8)) { n += 1u64 }
+    let v = number(t[0u64..n]) ?? return .None
+    let words: Vec<str> = []
+    let rest = t[n..t.len()].clone()
+    for w in rest.split(" ") { let own: str = w.clone(); if own.len() > 0u64 { words.push(own) } }
+    if words.len() == 0u64 || words.len() > 3u64 { return .None }
+    let from = find(words[0u64], words.len() == 1u64) ?? return .None
+    let to = if words.len() == 1u64 {
+        let other = partner(from.2)
+        let found: Option<(str, f64, str)> = .None
+        for u in table() { if u.2 == other { found = .Some((u.0.clone(), u.1, u.2.clone())) } }
+        found ?? return .None
+    } else {
+        if words.len() == 3u64 && !is_to(words[1u64]) { return .None }
+        find(words[words.len() - 1u64], false) ?? return .None
+    }
+    if from.0 != to.0 { return .None }
+    let out = if from.0 == "t" { from_base(to_celsius(v, from.1), to.1) } else { v * from.1 / to.1 }
+    .Some(("${show(out)} ${to.2}", "${show(v)} ${from.2}"))
+}
+
+fn is(q: str, want: str) -> bool { match convert(q) { .Some(r) => r.0 == want, .None => want == "" } }
+
+test "units as people type them" {
+    assert is("10 km in miles", "6.21371 mi")
+    assert is("72f to c", "22.2222 °C")
+    assert is("-40 c in f", "-40 °F")
+    assert is("0 c in k", "273.15 K")
+    assert is("5.9 ft in cm", "179.832 cm")
+    assert is("12 in in cm", "30.48 cm")
+    assert is("80 kg", "176.37 lb")
+    assert is("1,500 mb in gb", "1.5 GB")
+    assert is("1 gib in mib", "1,024 MiB")
+    assert is("90 min in h", "1.5 hours")
+    assert is("100 km/h in mph", "62.1371 mph")
+    assert is("1 mile m", "1,609.34 m")
+    assert is("2000000 mm in km", "2 km")
+    assert is("٥ كم إلى ميل", "3.10686 mi")
+    assert is("70 كيلو في رطل", "154.324 lb")
+    // Not conversions.
+    for q in ["10 km in kg", "10 m", "5 c", "10 downing street", "report 2024", "3 in 1", "km in miles", "7zip", "1password", "365 days", "10"] { assert is(q, "") }
+}

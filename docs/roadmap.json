@@ -1,7 +1,8 @@
 [
  {
   "title": "Hard-linked files show one path, and it can be out of date",
-  "body": "The index keeps one name per file record. Files with several hard links (package caches, Windows, Store apps) are listed once, and after a link is removed the shown path may no longer exist. On the test PC one drive has 1.6 million records but 3.2 million names.\n\nWanted: every link is found, and link changes are followed by reading the record again.\n\nLearned from Heimdall 1.0.8, which fixed the same problem."
+  "body": "The index keeps one name per file record. Files with several hard links (package caches, Windows, Store apps) are listed once, and after a link is removed the shown path may no longer exist. On the test PC one drive has 1.6 million records but 3.2 million names.\n\nWanted: every link is found, and link changes are followed by reading the record again.\n\nLearned from Heimdall 1.0.8, which fixed the same problem.",
+  "done": "Done in 0.5.0: every link is indexed, and link changes read the file record again. Tested on a real drive on every build."
  },
  {
   "title": "First open after a break takes about 0.35 s",
@@ -15,7 +16,8 @@
  },
  {
   "title": "Unit and currency conversion",
-  "body": "`10 km in miles`, `72 f in c`, `100 usd in egp`. Units need no network; currency should be opt-in because it does."
+  "body": "`10 km in miles`, `72 f in c`, `100 usd in egp`. Units need no network; currency should be opt-in because it does.",
+  "done": "Units are in 0.5.0, without network. Currency is left out on purpose: it would need a web service."
  },
  {
   "title": "Clipboard history",

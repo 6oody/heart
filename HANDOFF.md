@@ -51,6 +51,9 @@ it with `schtasks /run /tn HeartLaunch`. After a change to the service, also run
 - **Index.** Each distinct name is stored once and entries are grouped by name. A 32-bit letter mask
   skips most names. The file is mapped, so its pages are file cache and not private memory. Changes from
   the USN journal sit in an overlay; past 25 000 changes the file is rewritten while nobody searches.
+- **Hard links.** Each name is an entry; `by_rec` has a record's first entry and the sorted `link` table the
+  others. When a link changes, the journal names only one, so `file_names` reads the record again
+  (`FSCTL_GET_NTFS_FILE_RECORD`). `USN_REASON_HARD_LINK_CHANGE` is 0x10000; 0x400 is EA_CHANGE.
 - **Indexing.** The file table is read raw in 1 MB blocks: H: (1.6 million files, hard disk) took about
   25 s, against 15 minutes through FSCTL_ENUM_USN_DATA, which stays as the fallback. Timings are in
   `C:\Program Files\Heart\indexer.log`. An existing USN journal is never resized.
@@ -103,7 +106,7 @@ it with `schtasks /run /tn HeartLaunch`. After a change to the service, also run
 
 ## State (30 Dec 2026, evening)
 
-- Published: 0.4.0. 58 unit tests; on GitHub also install, service, Home, screens, NVDA and uninstall.
+- Published: 0.5.0. 60 unit tests; on GitHub also install, service, Home, screens, NVDA and uninstall.
 - The owner's PC still runs 0.3.1 with the first service build. Settings, Software Update installs the new
   one; then Settings, File Search updates the service and adds the helper (Windows asks).
 - The owner has not confirmed a Home press yet. The log of the installed copy (`heart.log`) shows opens.

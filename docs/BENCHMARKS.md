@@ -53,6 +53,9 @@ memory. 0.4.0 reuses their places; a test covers it, but the long run has not be
 Starting the command is part of every number. Inside Heart most searches take 5 to 80 ms. goz wins on
 one-letter and extension-only searches.
 
+With every hard link listed (0.5.0; two drives, 4.36 million names, `index-bench.ps1`) searches inside the
+service take 3 to 62 ms and it holds 5 MB of private memory.
+
 Everything's index was not loaded, and Flow Launcher, Listary and PowerToys were not installed, so there are
 no numbers for them. Spotlight and Alfred do not run on Windows. Downloads: Heart 2.0 MB, Flow Launcher
 2.1.4 97 MB, PowerToys 0.103 301 MB.
@@ -73,5 +76,5 @@ Not tested: a real sleep, games in exclusive full screen or with anti-cheat, and
 
 ## Where others are still better
 
-Each has an issue labelled `roadmap`: hard-linked files (Heimdall), unit and currency conversion, clipboard
+Each has an issue labelled `roadmap`: currency conversion, clipboard
 history and custom web searches (Raycast, Flow Launcher), and a signed exe.

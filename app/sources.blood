@@ -172,6 +172,7 @@ pub fn help_tips() -> Vec<Row> {
     add_tip(mut rows, "report", "Right-click a result (or Ctrl+Space) for copy path, show in Explorer and more")
     add_tip(mut rows, "bluetooth", "Windows Settings and Control Panel by name (try: power options)")
     add_tip(mut rows, "2^10 * 3", "Calculator: + - * / % ^, sqrt sin cos ln log pi e — Enter copies")
+    add_tip(mut rows, "10 km in miles", "Units: length, weight, volume, speed, time, data, area, temperature")
     add_tip(mut rows, "b64 hello", "Base64 encode (b64d decodes) — Enter copies")
     add_tip(mut rows, ">", "Switch between open windows")
     add_tip(mut rows, "g query", "Web search: g ddg yt gh wiki, then your query")
@@ -363,6 +364,10 @@ pub fn match_sources(query: str) -> Vec<Row> {
         p += 1u64
     }
 
+    match heimdall_blood.units.convert(q) {
+        .Some(r) => rows.push(Row { title: r.0.clone(), subtitle: "${r.1} — Enter copies the result", action_kind: .Calc, payload: r.0 }),
+        .None => {},
+    }
     match heimdall_blood.calc.eval(q) {
         .Some(value) => {
             let text = heimdall_blood.calc.format(value)

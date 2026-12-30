@@ -15,6 +15,7 @@ liquid-glass panel that floats over your desktop.
 | `report ext:pdf`, `holiday type:image` | Files on every drive, with `in:`, `-in:`, `size:>100mb`, `mod:week` |
 | `bluetooth` | Windows settings |
 | `2^10 * 3`, `b64 hello` | Calculator and Base64, Enter copies |
+| `10 km in miles`, `72f to c`, `80 kg` | Units, also in Arabic |
 | `>` | Switch between open windows |
 | `g rust lifetimes` | Web search (`g`, `ddg`, `yt`, `gh`, `wiki`) |
 | `note call the dentist` | Add a line to a Markdown notes file |

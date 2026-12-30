@@ -35,6 +35,7 @@ function Form($text,$full){ $f=New-Object Windows.Forms.Form -Property @{Text=$t
 
 Start-Trial
 $r=OpenClose 'plain'; Check 'Home' ($r -like 'opened=True front=True closed=True*') $r
+Press; [void](Shown $true); foreach($c in '10 km in miles'.ToCharArray()){ [void][Away]::PostMessage($h,0x102,[IntPtr][int]$c,[IntPtr]0) }; Start-Sleep 2; Shot 'units'; Press; [void](Shown $false); Start-Sleep -Milliseconds 500
 $f=Form 'Full screen, always on top' $true
 $r=OpenClose 'fullscreen'; Check 'Home over a full-screen always-on-top program' ($r -like 'opened=True front=True closed=True*') $r; $f.Close()
 

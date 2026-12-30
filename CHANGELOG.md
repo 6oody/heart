@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.0
+
+- **Units.** `10 km in miles`, `72f to c`, `1.5 gb in mb`, `80 kg` alone, and in Arabic `٥ كم إلى ميل`:
+  length, weight, volume, speed, time, data, area and temperature. Enter copies. No network needed.
+- **Every copy of a hard-linked file is found**, and none is shown after it is gone. Package folders and
+  Windows itself use such links; before, each file was listed once, sometimes under a path that no longer
+  existed. This needs the new search service: Settings, File Search.
+- Uninstalling no longer leaves the Start menu shortcut behind when Windows is reading it at that moment.
+
 ## 0.4.0
 
 - **Opens at once, also after a long break.** Heart now draws its glass itself instead of waking the
