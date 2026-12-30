@@ -44,7 +44,9 @@ jobs:
       - name: Install, use and uninstall
         shell: powershell
         timeout-minutes: 12
-        run: ./tools/e2e.ps1 (Resolve-Path dist/Heart-Setup.exe).Path $env:RUNNER_TEMP
+        run: |
+          New-Item -ItemType Directory shots -Force | Out-Null
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/e2e.ps1 (Resolve-Path dist/Heart-Setup.exe).Path $env:RUNNER_TEMP 2>&1 | Tee-Object shots/e2e.txt; exit $LASTEXITCODE
       - name: Home in awkward places
         if: always() && steps.build.outcome == 'success'
         shell: powershell
