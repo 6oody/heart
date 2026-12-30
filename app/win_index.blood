@@ -1296,10 +1296,11 @@ pub fn pipe_search(query: str, limit: u32) -> Option<Vec<heimdall_blood.proto.Hi
     }
 }
 
-/// (drives, files, ntfs) from the running service, or None.
-pub fn pipe_status() -> Option<(u32, u64, bool)> needs { WinIndex } {
+/// (drives, files, service build) from the running service, or None.
+pub fn pipe_status() -> Option<(u32, u64, u32)> needs { WinIndex } {
     let reply = ask_service(heimdall_blood.proto.encode_request(heimdall_blood.proto.OP_STATUS, 0u32, "").view_of()) ?? return .None
-    heimdall_blood.proto.decode_status(reply.view_of())
+    let s = heimdall_blood.proto.decode_status(reply.view_of()) ?? return .None
+    .Some((s.0, s.1, heimdall_blood.proto.status_build(reply.view_of())))
 }
 
 // ---- service host ----

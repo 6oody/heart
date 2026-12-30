@@ -151,6 +151,7 @@ struct State {
     crew: heimdall_blood.work.Crew = heimdall_blood.work.Crew {}
     // Files: the service, the newest search asked, the last answer.
     service: Service = .Unknown
+    service_build: u32 = 0u32
     asked: u64 = 0u64
     hits: Vec<heimdall_blood.proto.Hit> = []
     // The person chose a row; a late answer must not take it away.
@@ -945,7 +946,9 @@ priv fn grouped(n: u64) -> str {
 priv fn settings_rows(mut l: State) {
     let theme = match l.prefs.theme { .Auto => "Automatic", .Light => "Light", .Dark => "Dark" }
     let files = match l.service {
-        .There => option("File Search", "${grouped(l.live_entries)} items on ${l.drive_count} drives", "file-search", "On"),
+        .There => if l.service_build < heimdall_blood.prefs.SERVICE_BUILD {
+            option("File Search", "A newer search service comes with this version. Windows will ask you first.", "file-search", "Update")
+        } else { option("File Search", "${grouped(l.live_entries)} items on ${l.drive_count} drives", "file-search", "On") },
         .Missing => option("File Search", "Needs the Heart search service. Windows will ask you first.", "file-search", "Turn On"),
         .Unknown => option("File Search", "Indexing your drives. Results appear as each one is done.", "file-search", ""),
     }
@@ -1073,7 +1076,7 @@ priv fn open_settings(mut l: State) -> Outcome needs { heimdall_blood.win_sys.Wi
     l.preview = false
     l.login = heimdall_blood.win_sys.autostart_enabled()
     match heimdall_blood.win_index.pipe_status() {
-        .Some(st) => { l.service = .There; l.drive_count = st.0.to_u64(); l.live_entries = st.1 },
+        .Some(st) => { l.service = .There; l.drive_count = st.0.to_u64(); l.live_entries = st.1; l.service_build = st.2 },
         .None => l.service = if heimdall_blood.win_index.service_exists() { .Unknown } else { .Missing },
     }
     set_query(mut l, "")
@@ -1105,7 +1108,7 @@ priv fn change_option(mut l: State, id: str) -> Outcome
         "updates" => { l.prefs.updates = !l.prefs.updates; save_prefs(l) },
         "check-updates" => return check_updates(mut l),
         "update" => return get_update(mut l),
-        "file-search" => if l.service == .Missing { return install_service(mut l) },
+        "file-search" => if l.service == .Missing || (l.service == .There && l.service_build < heimdall_blood.prefs.SERVICE_BUILD) { return install_service(mut l) },
         "config" => {
             save_prefs(l)
             let dir = data_dir() ?? return .Stay
@@ -2784,7 +2787,7 @@ pub fn run() -> u8
         if args[pi] == "pipe-test" {
             let q = if pi + 1u64 < args.len() { args[pi + 1u64] } else { "report" }
             match heimdall_blood.win_index.pipe_status() {
-                .Some(st) => print_line("pipe volumes=${st.0} entries=${st.1} ntfs=${st.2}\n"),
+                .Some(st) => print_line("pipe volumes=${st.0} entries=${st.1} build=${st.2}\n"),
                 .None => return 1u8,
             }
             match heimdall_blood.win_index.pipe_search(q, PIPE_LIMIT) {

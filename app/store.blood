@@ -533,6 +533,26 @@ fn ends_with(at: u64, len: u64, ext: [u8]) -> bool needs { std.Unsafe } {
     true
 }
 
+// Bits of mask_bit for other scripts.
+const OTHER_SCRIPT: u32 = 0xe0000000u32
+
+fn has_other_script(t: [u8]) -> bool {
+    for c in t { if c >= 128u8 { return true } }
+    false
+}
+
+// name_score against the folded name, for queries in other scripts: the file
+// holds names as written, and Arabic needs more than lower case to compare.
+fn folded_score(at: u64, len: u64, q: heimdall_blood.query.Query) -> i32 needs { std.Unsafe, Mem } {
+    let raw: Vec<u8> = Vec.with_capacity<u8>(len)
+    for i in 0u64..len { raw.push(u8_at(at, i)) }
+    let b = heimdall_blood.query.fold_bytes(raw.view_of())
+    let n = b.len()
+    for _ in 0u64..32u64 { b.push(0u8) }
+    let s = name_score(Mem.address(b.view_of(), b.view_of(), 0u64), n, q)
+    if b.len() == 0u64 { NO } else { s }
+}
+
 fn name_score(at: u64, len: u64, q: heimdall_blood.query.Query) -> i32 needs { std.Unsafe } {
     if q.exts.len() > 0u64 {
         let ok = false
@@ -648,13 +668,21 @@ pub fn Image.search(m: Image, q: heimdall_blood.query.Query, limit: u64) -> Vec<
     let narrow = q.within.len() > 0u64 || q.exclude.len() > 0u64 || q.kind != .Any || q.needs_metadata()
     let keep = if narrow { 20000u64 } else { limit * 2u64 }
     let need: u32 = 0u32
-    for t in q.tokens { need = need | mask_of(t) }
+    // Other scripts: only that the name has some, since the mask was made from
+    // the name as written.
+    let other = false
+    for t in q.tokens {
+        need = need | (mask_of(t) & ~OTHER_SCRIPT)
+        if has_other_script(t) { other = true }
+    }
     let picks: Vec<Pick> = []
     let id: u64 = 0u64
     while id < m.names {
-        if u32_at(m.mask_at, id) & need == need {
+        let mask = u32_at(m.mask_at, id)
+        if mask & need == need && (!other || mask & OTHER_SCRIPT != 0u32) {
             let from = u32_at(m.off_at, id).to_u64()
-            let s = name_score(m.name_at + from, u32_at(m.off_at, id + 1u64).to_u64() - from, q)
+            let len = u32_at(m.off_at, id + 1u64).to_u64() - from
+            let s = if other { folded_score(m.name_at + from, len, q) } else { name_score(m.name_at + from, len, q) }
             if s != NO {
                 picks.push(Pick { id: id.to_u32(), score: s })
                 if picks.len() >= keep * 8u64 { prune(mut picks, keep) }
@@ -692,7 +720,7 @@ pub fn Image.search(m: Image, q: heimdall_blood.query.Query, limit: u64) -> Vec<
 
 // name_score for text on the heap (memcpy of 0 bytes returns its address).
 fn extra_score(name: str, q: heimdall_blood.query.Query) -> i32 needs { std.Unsafe, Mem } {
-    let b: Vec<u8> = std.bytes.of_str(name)
+    let b: Vec<u8> = heimdall_blood.query.fold(name)
     let n = b.len()
     for _ in 0u64..32u64 { b.push(0u8) }
     let s = name_score(Mem.address(b.view_of(), b.view_of(), 0u64), n, q)
@@ -787,6 +815,11 @@ test "store: search, filters and overlay" {
         assert paths(m, "ext:pdf").len() == 2u64
         assert paths(m, "report in:me").len() == 2u64
         assert paths(m, "\u{62A}\u{642}\u{631}\u{64A}\u{631}").len() == 1u64
+        // Typed without hamza or with other letter forms, it is still found.
+        assert paths(m, "تقرير").len() == 1u64
+        assert paths(m, "تقـريـر").len() == 1u64
+        assert paths(m, "تَقرير ext:docx").len() == 1u64
+        assert paths(m, "تقارير").len() == 0u64
         assert paths(m, "type:folder in:users").len() == 2u64
         // Rename the folder, add a file under it, delete a file.
         m.upsert(21u32, 20u32, "Owner", true, false)

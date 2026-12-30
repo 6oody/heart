@@ -5,6 +5,10 @@
 - **Actions for any result.** Right-click it, or press the menu key, Shift + F10 or Ctrl + Space: open,
   show in Explorer, copy the path or name, run as administrator, properties, remove from recents. Type to
   filter; Esc goes back to where you were.
+- **Arabic the way people type it.** أحمد, احمد and إحمد find each other, as do ة/ه and ى/ي; vowel marks and
+  tatweel are ignored. For files this needs the new search service, see below.
+- **The search service can be updated from Heart.** After an update that brings a newer one, Settings →
+  File Search offers it. Windows asks for permission.
 - **Update checks no longer use GitHub's API**, which allows 60 requests an hour per address and could
   leave people on a shared connection without updates.
 

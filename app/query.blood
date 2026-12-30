@@ -17,12 +17,40 @@ pub struct Query {
     pub modified_after: Option<u64> = .None
 }
 
-pub fn fold(s: str) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity<u8>(s.len())
+pub fn fold(s: str) -> Vec<u8> { fold_bytes(s) }
+
+/// The form names and queries are compared in: ASCII lower case, and Arabic
+/// as people type it. Alef with hamza or madda counts as plain alef, teh
+/// marbuta as heh, alef maksura and Farsi yeh as yeh, Farsi kaf as kaf;
+/// vowel marks and tatweel are ignored.
+pub fn fold_bytes(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(b.len())
     let i: u64 = 0u64
-    while i < s.len() {
-        let c = s.byte(i)
-        out.push(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+    while i < b.len() {
+        let c = b[i]
+        if c < 128u8 {
+            out.push(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+            i += 1u64
+            continue
+        }
+        if c >= 0xd8u8 && c <= 0xdbu8 && i + 1u64 < b.len() {
+            let d = b[i + 1u64]
+            i += 2u64
+            let pair = (c.to_u32() << 8u32) | d.to_u32()
+            // Tatweel, and the marks from fathatan to sukun.
+            if pair == 0xd980u32 || (pair >= 0xd98bu32 && pair <= 0xd992u32) { continue }
+            let to = match pair {
+                0xd8a2u32 | 0xd8a3u32 | 0xd8a5u32 | 0xd9b1u32 => 0xd8a7u32,
+                0xd8a9u32 => 0xd987u32,
+                0xd989u32 | 0xdb8cu32 => 0xd98au32,
+                0xdaa9u32 => 0xd983u32,
+                _ => pair,
+            }
+            out.push((to >> 8u32).to_u8())
+            out.push((to & 255u32).to_u8())
+            continue
+        }
+        out.push(c)
         i += 1u64
     }
     out
@@ -315,4 +343,13 @@ test "query filters" {
     let q4 = parse("notes -in:node_modules", 1000000u64)
     assert q4.excludes_path("c:\\code\\app\\node_modules\\lib\\notes.md")
     assert !q4.excludes_path("c:\\code\\node_modules_backup\\notes.md")
+}
+
+test "Arabic folds to the way people type it" {
+    assert fold("أحمد") == fold("احمد") && fold("إحمد") == fold("احمد") && fold("آحمد") == fold("احمد")
+    assert fold("مدرسة") == fold("مدرسه")
+    assert fold("مصطفى") == fold("مصطفي")
+    assert fold("مُحَمَّد") == fold("محمد") && fold("محـــمد") == fold("محمد")
+    assert fold("ABC é") == std.bytes.of_str("abc é")
+    assert fold("محمد") != fold("محمود")
 }

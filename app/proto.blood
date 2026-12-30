@@ -5,7 +5,8 @@ namespace heimdall_blood.proto
 //   Request:  [op: u8][limit: u32 le][query: utf8...]
 //   Search:   [n: u32][total: u64][micros: u32]
 //             then n x [dir: u8][score: i32][len: u16][path: utf8]
-//   Status:   [volumes: u32][entries: u64][ntfs: u8]
+//   Status:   [volumes: u32][entries: u64][ntfs: u8][service build: u32]
+//             (services before build 2 leave the last field out)
 
 pub const OP_SEARCH: u8 = 1u8
 pub const OP_STATUS: u8 = 2u8
@@ -87,12 +88,16 @@ pub fn decode_results(frame: [u8]) -> Option<(Vec<Hit>, u64)> {
 }
 
 pub fn encode_status(volumes: u32, entries: u64, ntfs: bool) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(13u64)
+    let out = std.bytes.Bytes.with_capacity(17u64)
     out.push_u32_le(volumes)
     out.push_u64_le(entries)
     out.push_byte(if ntfs { 1u8 } else { 0u8 })
+    out.push_u32_le(heimdall_blood.prefs.SERVICE_BUILD)
     std.bytes.Bytes.into_vec(move out)
 }
+
+/// Which build of the service answered; 0 = older than build 2.
+pub fn status_build(frame: [u8]) -> u32 { if frame.len() < 17u64 { 0u32 } else { u32_at(frame, 13u64) } }
 
 // (volumes, entries, ntfs)
 pub fn decode_status(frame: [u8]) -> Option<(u32, u64, bool)> {
@@ -124,6 +129,10 @@ test "proto framing matches rust wire format" {
         },
         .None => assert false,
     }
+    assert status_build(encode_status(5u32, 2000000u64, true)) == heimdall_blood.prefs.SERVICE_BUILD
+    // The 13-byte answer of earlier services still reads.
+    let old: Vec<u8> = Vec.filled(13u64, 1u8)
+    assert status_build(old) == 0u32 && decode_status(old).is_some()
     match decode_status(encode_status(5u32, 2000000u64, true)) {
         .Some(st) => {
             assert st.0 == 5u32

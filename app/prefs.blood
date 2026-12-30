@@ -5,6 +5,10 @@ namespace heimdall_blood.prefs
 
 pub const VERSION: str = "0.3.3"
 
+// Raised whenever the search service itself changes, so that Heart offers to
+// update a service installed by an earlier version (which reports 0).
+pub const SERVICE_BUILD: u32 = 2u32
+
 @derive(Copy, Eq) pub enum Theme { Auto, Light, Dark }
 
 pub struct Prefs {

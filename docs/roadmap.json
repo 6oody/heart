@@ -8,16 +8,8 @@
   "body": "Five minutes after hiding, Heart gives the graphics device back to save about 35 MB. Making it again takes 170 to 330 ms on a GT 1030, so that one open is slow; others take 50 to 125 ms.\n\nTried and rejected: keeping the driver's code loaded saves only about 30 ms and costs 35 MB while hidden."
  },
  {
-  "title": "Search Arabic the way people type it",
-  "body": "`أحمد`, `احمد` and `إحمد` should find each other, as should ة/ه, ى/ي, with or without diacritics and tatweel."
- },
- {
   "title": "Screen reader support",
   "body": "The panel is one drawn surface, so Narrator and NVDA read nothing. Expose the field, the list and the selected row through UI Automation."
- },
- {
-  "title": "Update the search service from inside Heart",
-  "body": "A self-update replaces the launcher only. Settings should notice an older service and offer to update it (Windows asks for permission)."
  },
  {
   "title": "Unit and currency conversion",

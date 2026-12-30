@@ -67,6 +67,10 @@ it with `schtasks /run /tn HeartLaunch`. After a change to the service, also run
 - **Caret.** Drawn by the shader, so its fades need no redrawing.
 - **Icons.** Large artwork scaled down with a Lanczos filter, but only when it is the same picture as the
   shell's small version. Square tiles get round corners. `heart.exe icon <item> <file>` shows the scores.
+- **Service build.** Raise `prefs.SERVICE_BUILD` whenever `store`, `mft`, `query`, `proto` or the service part
+  of `win_index` changes: Heart then offers to update an older installed service.
+- **Comparing names.** `query.fold` is the one form names and queries are compared in (ASCII lower case plus
+  Arabic letter forms). The index stores names as written; other scripts are folded during the search.
 - **Threads.** Workers get jobs as posted messages with a heap block and answer with `Event.Work`. Whoever
   unpacks a block frees it. A newer search replaces a waiting one.
 - **Glass.** Text and icons are drawn on a flat average colour; the shader recovers their alpha and puts
