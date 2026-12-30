@@ -563,7 +563,8 @@ pub struct Window {
 // 1 yes, 2 no.
 // 13: the object screen readers read, once one asked. 14: the hook's thread.
 // 15: Windows also gave us the key as a hotkey. 16: lent to the helper.
-const STATE_BYTES: u64 = 136u64
+// 17: when the single key was last seen going down.
+const STATE_BYTES: u64 = 144u64
 
 fn wide(t: str) -> Vec<u16> { std.sys.utf8_to_utf16_nul(t) }
 
@@ -818,7 +819,12 @@ fn on_keyboard_hook(code: i32, w: u64, l: i64) -> i64 needs { WinWindow } {
         if vk == target && target != 0u32
             && (target != VK_HOME || (flags & LLKHF_EXTENDED) != 0u32) {
             if down {
-                if state_get(state, 10u64) != 0u64 { return 1i64 }
+                // Still held: Windows repeats a held key many times a second. After
+                // a longer gap its release went to a program that hides keys from
+                // us, and this is a new press.
+                let last = state_get(state, 17u64).to_u32()
+                state_set(state, 17u64, time.to_u64())
+                if state_get(state, 10u64) != 0u64 && time.wrapping_sub(last) < 1200u32 { return 1i64 }
                 let mods_held = WinWindow.async_key(VK_SHIFT) < 0i16
                     || WinWindow.async_key(VK_CONTROL) < 0i16
                     || WinWindow.async_key(VK_MENU) < 0i16

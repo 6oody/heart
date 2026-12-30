@@ -60,6 +60,11 @@ jobs:
           $ErrorActionPreference='Continue'
           powershell -NoProfile -ExecutionPolicy Bypass -File tools/reader.ps1 (Resolve-Path world/heart.exe).Path 2>&1 | Tee-Object shots/reader.txt; $a=$LASTEXITCODE
           powershell -NoProfile -ExecutionPolicy Bypass -File tools/nvda.ps1 (Resolve-Path world/heart.exe).Path (Resolve-Path shots).Path 2>&1 | Tee-Object shots/nvda.txt; exit ($a+$LASTEXITCODE)
+      - name: Several screens and scales
+        if: always() && steps.build.outcome == 'success'
+        shell: powershell
+        timeout-minutes: 8
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/screens.ps1 (Resolve-Path world/heart.exe).Path (Resolve-Path shots).Path 2>&1 | Tee-Object shots/screens.txt; exit $LASTEXITCODE
       - uses: actions/upload-artifact@v6
         if: always() && steps.build.outcome == 'success'
         with: { name: shots, path: shots/ }

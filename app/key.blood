@@ -3,9 +3,11 @@ namespace heimdall_blood.key
 // Home while an administrator program is in front.
 //
 // Windows hides the keyboard from ordinary programs then: neither Heart's hook
-// nor its hotkey hears anything. The search service, which an administrator
-// installed, therefore keeps one small helper (`--key`) with the person's own
-// administrator rights. It asks Windows for the bare Home key and nothing
+// nor its hotkey hears anything. Installing the search service, which needs an
+// administrator's yes, therefore also adds a scheduled task that starts one
+// small helper (`--key`) with the person's own administrator rights when they
+// sign in. It runs from Program Files, where only administrators can change
+// it, and the service itself gains no privileges. The helper asks Windows for the bare Home key and nothing
 // else, only while an administrator program is in front, and tells Heart. It
 // has no keyboard hook, so it cannot see other keys, and it has no window or
 // pipe, so other programs have no way to talk to it.
@@ -33,19 +35,13 @@ pub shareable extern service Key {
     fn give_back(process: u64) -> i32 = "K32EmptyWorkingSet";
     fn me() -> u64 = "GetCurrentProcess";
 
-    // The service's side.
-    fn console_session() -> u32 = "WTSGetActiveConsoleSessionId";
-    fn person(session: u32, @ptr mut token: [u64]) -> i32 = "WTSQueryUserToken";
-    fn copy_token(token: u64, access: u32, security: u64, level: i32, kind: i32, @ptr mut out: [u64]) -> i32 = "DuplicateTokenEx";
-    fn start_as(token: u64, @ptr exe: [u16], @ptr line: [u16], p: u64, t: u64, inherit: i32, flags: u32, env: u64, @ptr dir: [u16], @ptr how: [u64], @ptr mut out: [u64]) -> i32 = "CreateProcessAsUserW";
-    fn job(security: u64, name: u64) -> u64 = "CreateJobObjectW";
-    fn job_rules(job: u64, class: i32, @ptr rules: [u64], n: u32) -> i32 = "SetInformationJobObject";
-    fn join(job: u64, process: u64) -> i32 = "AssignProcessToJobObject";
+    // Setting it up.
+    fn start(@ptr exe: [u16], @ptr line: [u16], p: u64, t: u64, inherit: i32, flags: u32, env: u64, @ptr dir: [u16], @ptr how: [u64], @ptr mut out: [u64]) -> i32 = "CreateProcessW";
     fn wait(h: u64, ms: u32) -> u32 = "WaitForSingleObject";
-    fn stop(process: u64, code: u32) -> i32 = "TerminateProcess";
-    fn heap() -> u64 = "GetProcessHeap";
-    fn alloc(heap: u64, flags: u32, n: u64) -> u64 = "HeapAlloc";
-    fn put16(to: u64, @ptr from: [u16], n: u64) -> u64 = "memcpy";
+    fn result(process: u64, @ptr mut code: [u32]) -> i32 = "GetExitCodeProcess";
+    fn system_folder(@ptr mut path: [u16], n: u32) -> u32 = "GetSystemDirectoryW";
+    fn mutex(security: u64, owned: i32, @ptr name: [u16]) -> u64 = "CreateMutexW";
+    fn error() -> u32 = "GetLastError";
 }
 
 const HOME: u32 = 0x24u32
@@ -90,8 +86,11 @@ const CHANGED: u32 = 0x8001u32
 @c_fn("heart_front_changed")
 fn on_front(_hook: u64, _event: u32, _h: u64, _object: i32, _child: i32, _thread: u32, _time: u32) needs { Key } { let _ = Key.post_thread(Key.thread(), CHANGED, 0u64, 0i64) }
 
-/// The helper itself; runs until the service or the session ends.
+/// The helper itself; runs until the session ends or the task is stopped.
 pub fn listen(class_name: str) -> u8 needs { Key } {
+    // One for each person signed in.
+    let _ = Key.mutex(0u64, 0i32, wide("Local\\HeartKey").view_of())
+    if Key.error() == 183u32 { return 0u8 }
     // EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT: called on this thread.
     if Key.watch(3u32, 3u32, 0u64, Key.p_front().raw(), 0u32, 0u32, 0u32) == 0u64 { return 1u8 }
     let name = wide(class_name)
@@ -118,72 +117,49 @@ pub fn listen(class_name: str) -> u8 needs { Key } {
     0u8
 }
 
-/// What the service keeps running for the person at the screen.
-pub struct Helper {
-    job: u64 = 0u64
-    process: u64 = 0u64
-    session: u32 = 0xffffffffu32
-    // Why there is none, for the service's log.
-    pub why: str = ""
+const TASK: str = "Heart Home key"
+
+// Everyone on the PC, each with the most rights they have; no time limit.
+fn task_xml(exe: str) -> str {
+    let path = exe.replace("&", "&amp;")
+    "<?xml version=\"1.0\"?>\r\n<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><RegistrationInfo><Description>Lets the Home key open Heart while an administrator program is in front.</Description></RegistrationInfo><Triggers><LogonTrigger/></Triggers><Principals><Principal id=\"P\"><GroupId>S-1-5-32-545</GroupId><RunLevel>HighestAvailable</RunLevel></Principal></Principals><Settings><MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>4</Priority></Settings><Actions Context=\"P\"><Exec><Command>$path</Command><Arguments>--key</Arguments></Exec></Actions></Task>"
 }
 
-/// Start the helper after someone signs in, or again if it ended. True when
-/// a new one was started.
-pub fn Helper.keep(mut k: Helper, exe: str) -> bool needs { Key } {
-    let session = Key.console_session()
-    // Session 0 is the services' own; there is no screen in it.
-    if session == 0u32 || session == 0xffffffffu32 { k.why = "nobody at the screen (session $session)"; return false }
-    if k.process != 0u64 {
-        if k.session == session && Key.wait(k.process, 0u32) == 258u32 { return false }
-        let _ = Key.stop(k.process, 0u32)
-        let _ = Key.close(k.process)
-        k.process = 0u64
-    }
-    let token: [u64; 1] = [0u64]
-    if Key.person(session, mut token) == 0i32 { k.why = "nobody signed in to session $session"; return false }
-    defer { let _ = Key.close(token[0]) }
-    // TokenElevationType: 3 = a limited token with a full one linked to it.
-    let kind: [u32; 1] = [0u32]
-    let got: [u32; 1] = [0u32]
-    let _ = Key.token_u32(token[0], 18u32, mut kind, 4u32, mut got)
-    let full: [u64; 1] = [0u64]
-    if kind[0] == 3u32 {
-        if Key.token_u64(token[0], 19u32, mut full, 8u32, mut got) == 0i32 { return false }
-    } else {
-        // Already an administrator's token, or a person who has none to use.
-        let up: [u32; 1] = [0u32]
-        let _ = Key.token_u32(token[0], 20u32, mut up, 4u32, mut got)
-        if up[0] == 0u32 { k.why = "the person is not an administrator"; return false }
-    }
-    let own: [u64; 1] = [0u64]
-    // MAXIMUM_ALLOWED, SecurityImpersonation, TokenPrimary
-    let ok = Key.copy_token(if full[0] != 0u64 { full[0] } else { token[0] }, 0x2000000u32, 0u64, 2i32, 1i32, mut own)
-    if full[0] != 0u64 { let _ = Key.close(full[0]) }
-    if ok == 0i32 { k.why = "no usable token"; return false }
-    defer { let _ = Key.close(own[0]) }
-    if k.job == 0u64 {
-        // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: it never outlives the service.
-        k.job = Key.job(0u64, 0u64)
-        let rules: [u64; 18] = [0u64; 18]
-        rules[2] = 0x2000u64
-        let _ = Key.job_rules(k.job, 9i32, rules, 144u32)
-    }
-    let desk = wide("winsta0\\default")
-    let at = Key.alloc(Key.heap(), 8u32, 64u64)
-    if at == 0u64 { return false }
-    let _ = Key.put16(at, desk.view_of(), desk.len() * 2u64)
-    let how: [u64; 13] = [104u64, 0u64, at, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+// Windows' own schtasks.exe, without a window. False unless it succeeded.
+fn schtasks(what: str) -> bool needs { Key } {
+    let units: Vec<u16> = Vec.filled(300u64, 0u16)
+    let n = Key.system_folder(mut units.view_of_mut(), 300u32).to_u64()
+    if n == 0u64 || n >= 300u64 { return false }
+    let folder = std.sys.utf16_slice_to_utf8(units.view_of()[0u64..n]) catch { std.sys.Utf16Invalid { .. } => return false }
+    let exe = "$folder\\schtasks.exe"
+    let how: [u64; 13] = [104u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
     let made: [u64; 3] = [0u64, 0u64, 0u64]
-    let cut = exe.len()
-    while cut > 3u64 && exe.byte(cut - 1u64) != 92u8 { cut -= 1u64 }
-    // The service's own environment and folder: nothing in them comes from
-    // the person's account. CREATE_NO_WINDOW | CREATE_SUSPENDED not needed.
-    let started = Key.start_as(own[0], wide(exe).view_of(), wide("\"$exe\" --key").view_of(), 0u64, 0u64, 0i32, 0x08000000u32, 0u64, wide(exe[0u64..cut]).view_of(), how, mut made) != 0i32
-    if !started { k.why = "could not start"; return false }
-    k.why = ""
-    let _ = Key.join(k.job, made[0])
+    // CREATE_NO_WINDOW
+    if Key.start(wide(exe).view_of(), wide("\"$exe\" $what").view_of(), 0u64, 0u64, 0i32, 0x08000000u32, 0u64, wide(folder).view_of(), how, mut made) == 0i32 { return false }
+    let _ = Key.wait(made[0], 20000u32)
+    let code: [u32; 1] = [1u32]
+    let _ = Key.result(made[0], mut code)
+    let _ = Key.close(made[0])
     let _ = Key.close(made[1])
-    k.process = made[0]
-    k.session = session
-    true
+    code[0] == 0u32
+}
+
+/// Add the task and start the helper (as administrator, while installing).
+pub fn install(exe: str) -> bool needs { Key, heimdall_blood.win_index.WinIndex } {
+    // Written beside the exe, where only administrators can touch it.
+    let file = "$exe.task.xml"
+    if !heimdall_blood.win_index.save_file(file, std.bytes.of_str(task_xml(exe)).view_of()) { return false }
+    let made = schtasks("/create /f /tn \"$TASK\" /xml \"$file\"")
+    let _ = heimdall_blood.win_index.delete_file(file)
+    made && schtasks("/run /tn \"$TASK\"")
+}
+
+/// End the helper; its exe can be replaced afterwards.
+pub fn stop() needs { Key } { let _ = schtasks("/end /tn \"$TASK\"") }
+pub fn uninstall() needs { Key } { stop(); let _ = schtasks("/delete /f /tn \"$TASK\"") }
+
+test "the task runs our exe with the person's rights" {
+    let x = task_xml("C:\\Program Files\\Heart & co\\heart-indexer.exe")
+    assert x.contains("<Command>C:\\Program Files\\Heart &amp; co\\heart-indexer.exe</Command><Arguments>--key</Arguments>")
+    assert x.contains("HighestAvailable") && !x.contains("S-1-5-18")
 }

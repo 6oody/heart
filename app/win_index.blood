@@ -981,7 +981,7 @@ fn answer(disks: Vec<Disk>, ask: [u8]) -> Vec<u8> needs { WinIndex, std.Unsafe, 
 
 /// Load or build every fixed drive's index in `folder`, then answer searches
 /// until `stop` is signalled.
-fn serve(folder: str, name: str, stop: u64) -> bool needs { WinIndex, std.Unsafe, heimdall_blood.store.Mem, heimdall_blood.key.Key } {
+fn serve(folder: str, name: str, stop: u64) -> bool needs { WinIndex, std.Unsafe, heimdall_blood.store.Mem } {
     let .Some(sv) = Server.new(name, stop) else { return false }
     service_log("start ${heimdall_blood.prefs.VERSION}")
     let disks: Vec<Disk> = []
@@ -1017,15 +1017,7 @@ fn serve(folder: str, name: str, stop: u64) -> bool needs { WinIndex, std.Unsafe
     }
     let followed: u64 = 0u64
     let trimmed = false
-    let helper = heimdall_blood.key.Helper {}
-    let helped: u64 = 0u64
     while !sv.stopping() {
-        if !testing && since(helped) > 4000u64 {
-            let before = helper.why.clone()
-            if helper.keep(own_path()) { service_log("Home key helper started") }
-            else if helper.why != before && helper.why.len() > 0u64 { service_log("no Home key helper: ${helper.why}") }
-            helped = WinIndex.ticks()
-        }
         if sv.poll(disks, if trimmed && !testing { 30000u32 } else if testing { 200u32 } else { 5000u32 }) { trimmed = false }
         if since(followed) > 1500u64 {
             // After the answer, not before it: a search never waits on this.
@@ -1071,7 +1063,7 @@ fn serve(folder: str, name: str, stop: u64) -> bool needs { WinIndex, std.Unsafe
 
 /// `heart.exe index-serve <folder>`: the server in a console, on the test
 /// pipe, with whatever index files are in the folder.
-pub fn serve_console(folder: str) -> bool needs { WinIndex, std.Unsafe, heimdall_blood.store.Mem, heimdall_blood.key.Key } {
+pub fn serve_console(folder: str) -> bool needs { WinIndex, std.Unsafe, heimdall_blood.store.Mem } {
     serve(folder, TEST_PIPE_NAME, 0u64)
 }
 
@@ -1344,10 +1336,10 @@ fn on_service_control(control: u32, _event: u32, _data: u64, context: u64) -> u3
 
 @c_fn("heimdall_blood_service_main")
 fn on_service_main(_argc: u32, _argv: u64) {
-    provide { std.Unsafe } { provide { WinIndex, heimdall_blood.store.Mem, heimdall_blood.key.Key } { service_body() } }
+    provide { std.Unsafe } { provide { WinIndex, heimdall_blood.store.Mem } { service_body() } }
 }
 
-fn service_body() needs { WinIndex, std.Unsafe, heimdall_blood.store.Mem, heimdall_blood.key.Key } {
+fn service_body() needs { WinIndex, std.Unsafe, heimdall_blood.store.Mem } {
     let cell = cell_new(3u64)
     if cell == 0u64 { return }
     let stop = WinIndex.create_event(.None, 1i32, 0i32, 0u64)
@@ -1391,7 +1383,7 @@ fn stop_and_wait(service: u64) needs { WinIndex } {
 /// Program Files\Heart, lock down the index folder, register the service with
 /// the fewest privileges it needs, start it, and retire the original
 /// Heimdall service it replaces. 0 = done, else the step that failed.
-pub fn service_install() -> u32 needs { WinIndex } {
+pub fn service_install() -> u32 needs { WinIndex, heimdall_blood.key.Key } {
     if !is_elevated() { return 1u32 }
     // From the shell, not %ProgramFiles%: people can redefine that variable.
     // CSIDL_PROGRAM_FILES = 0x26.
@@ -1410,6 +1402,7 @@ pub fn service_install() -> u32 needs { WinIndex } {
     defer { let _ = WinIndex.close_service(scm) }
     let service = WinIndex.open_service(scm, wide(SERVICE_NAME).view_of(), 0xf01ffu32)
     if service != 0u64 { stop_and_wait(service) }
+    heimdall_blood.key.stop()
     // An old service that is still inside a long disk read keeps its exe locked,
     // but Windows lets a running exe be renamed.
     let _ = WinIndex.delete_file(wide("$exe.old").view_of())
@@ -1442,6 +1435,9 @@ pub fn service_install() -> u32 needs { WinIndex } {
         WinIndex.sleep(500u32)
     }
     if !started { return 9u32 }
+    // Without the helper everything works except Home over administrator
+    // programs, so its failure does not undo the service.
+    let _ = heimdall_blood.key.install(exe)
     let old = WinIndex.open_service(scm, wide(OLD_SERVICE).view_of(), 0xf01ffu32)
     if old != 0u64 {
         stop_and_wait(old)
@@ -1452,7 +1448,8 @@ pub fn service_install() -> u32 needs { WinIndex } {
 }
 
 /// Stop and remove the service and its files (elevated).
-pub fn service_uninstall() -> bool needs { WinIndex } {
+pub fn service_uninstall() -> bool needs { WinIndex, heimdall_blood.key.Key } {
+    heimdall_blood.key.uninstall()
     let scm = WinIndex.open_scm(0u64, 0u64, 0xf003fu32)
     if scm == 0u64 { return false }
     defer { let _ = WinIndex.close_service(scm) }

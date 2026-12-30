@@ -29,8 +29,8 @@ Rename-Item $new "heart-e2e-renamed-$PID.txt"
 Check 'follows a rename' (Wait-For 30 { (Find "heart-e2e-renamed-$PID") -eq 1 -and (Find "heart-e2e-marker-$PID") -eq 0 })
 Remove-Item "C:\heart-e2e-renamed-$PID.txt"
 Check 'forgets a deleted file' (Wait-For 30 { (Find "heart-e2e-renamed-$PID") -eq 0 })
-Check 'service keeps its Home key helper in the signed-in session' (Wait-For 45 { @(Get-Process heart-indexer | Where-Object SessionId -ne 0).Count -eq 1 })
-"::notice::this session: $((Get-Process -Id $PID).SessionId) explorer: $((Get-Process explorer -ErrorAction SilentlyContinue | ForEach-Object SessionId) -join ',') $((Get-Content "$env:ProgramFiles\Heart\indexer.log") -match 'helper' -join ' / ')"
+Check 'the Home key helper runs in the signed-in session' (Wait-For 45 { @(Get-Process heart-indexer | Where-Object SessionId -ne 0).Count -eq 1 })
+"::notice::this session: $((Get-Process -Id $PID).SessionId) explorer: $((Get-Process explorer -ErrorAction SilentlyContinue | ForEach-Object SessionId) -join ',') task: $((schtasks /query /tn "Heart Home key" /fo csv /nh) -join ' ')"
 "::notice::sessions: $((Get-Process heart-indexer | ForEach-Object { "$($_.SessionId):$([math]::Round($_.PrivateMemorySize64/1MB,1))MB" }) -join ' ')"
 # Home, through Windows and the real hook
 $t=(& "$PSScriptRoot\home.ps1" $exe $Out) -join "`n"; $t; "::notice::$($t -replace '\r?\n',' / ')"
@@ -50,6 +50,7 @@ Check 'exactly one Heart runs' (Wait-For 15 { @(Get-Process heart -ErrorAction S
 $c=Run $exe '--uninstall --quiet'; Check "uninstall exit code $c" ($c -eq 0)
 Check 'program folder gone' (Wait-For 60 { -not (Test-Path $dir) })
 Check 'service gone' (Wait-For 30 { -not (Get-Service HeartIndexer -ErrorAction SilentlyContinue) })
+Check 'helper task gone' (-not (Get-ScheduledTask 'Heart Home key' -ErrorAction SilentlyContinue))
 Check 'service files gone' (Wait-For 10 { -not (Test-Path "$env:ProgramFiles\Heart") })
 Check 'shortcut gone' (-not (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Heart.lnk"))
 Check 'login entry gone' (-not (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run').Heart)
