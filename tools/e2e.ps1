@@ -30,6 +30,7 @@ Check 'follows a rename' (Wait-For 30 { (Find "heart-e2e-renamed-$PID") -eq 1 -a
 Remove-Item "C:\heart-e2e-renamed-$PID.txt"
 Check 'forgets a deleted file' (Wait-For 30 { (Find "heart-e2e-renamed-$PID") -eq 0 })
 Check 'service keeps its Home key helper in the signed-in session' (Wait-For 45 { @(Get-Process heart-indexer | Where-Object SessionId -ne 0).Count -eq 1 })
+"::notice::this session: $((Get-Process -Id $PID).SessionId) explorer: $((Get-Process explorer -ErrorAction SilentlyContinue | ForEach-Object SessionId) -join ',') $((Get-Content "$env:ProgramFiles\Heart\indexer.log") -match 'helper' -join ' / ')"
 "::notice::sessions: $((Get-Process heart-indexer | ForEach-Object { "$($_.SessionId):$([math]::Round($_.PrivateMemorySize64/1MB,1))MB" }) -join ' ')"
 # Home, through Windows and the real hook
 $t=(& "$PSScriptRoot\home.ps1" $exe $Out) -join "`n"; $t; "::notice::$($t -replace '\r?\n',' / ')"

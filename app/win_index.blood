@@ -1021,7 +1021,9 @@ fn serve(folder: str, name: str, stop: u64) -> bool needs { WinIndex, std.Unsafe
     let helped: u64 = 0u64
     while !sv.stopping() {
         if !testing && since(helped) > 4000u64 {
+            let before = helper.why.clone()
             if helper.keep(own_path()) { service_log("Home key helper started") }
+            else if helper.why != before && helper.why.len() > 0u64 { service_log("no Home key helper: ${helper.why}") }
             helped = WinIndex.ticks()
         }
         if sv.poll(disks, if trimmed && !testing { 30000u32 } else if testing { 200u32 } else { 5000u32 }) { trimmed = false }

@@ -163,6 +163,8 @@ const APP_SHOW: u32 = 0x8002u32
 pub const APP_HOOK_HOTKEY: u32 = 0x8003u32
 // Sent by the installer and uninstaller.
 pub const APP_QUIT: u32 = 0x8004u32
+/// From the helper (key.blood): 1 = let go of the hotkey, 0 = take it back.
+pub const APP_LEND: u32 = 0x8005u32
 // Relayed sent-messages: the window proc re-posts these so poll_event sees
 // them in order with everything else.
 const RELAY_PAINT: u32 = 0x8401u32
@@ -560,8 +562,8 @@ pub struct Window {
 // Slot 11: also accept simulated keys (trial runs only); 12: hook installed,
 // 1 yes, 2 no.
 // 13: the object screen readers read, once one asked. 14: the hook's thread.
-// 15: Windows also gave us the key as a hotkey.
-const STATE_BYTES: u64 = 128u64
+// 15: Windows also gave us the key as a hotkey. 16: lent to the helper.
+const STATE_BYTES: u64 = 136u64
 
 fn wide(t: str) -> Vec<u16> { std.sys.utf8_to_utf16_nul(t) }
 
@@ -690,6 +692,7 @@ fn on_hook_thread(window: u64) -> u32 needs { WinWindow } {
             hook = WinWindow.set_hook(WH_KEYBOARD_LL, WinWindow.keyboard_hook(), WinWindow.module(0u64), 0u32)
             arm(state)
         }
+        if msg.id == KEY_LENT { arm(state) }
         if msg.id == WM_TIMER {
             let _ = WinWindow.kill_timer(0u64, msg.w)
             arm(state)
@@ -700,11 +703,13 @@ fn on_hook_thread(window: u64) -> u32 needs { WinWindow } {
 
 // Thread message: install the hook afresh (after sleep, or a new key).
 const HOOK_AGAIN: u32 = 0x8010u32
+// Thread message: the hotkey was lent out or came back.
+const KEY_LENT: u32 = 0x8011u32
 
 fn arm(state: u64) needs { WinWindow } {
     let _ = WinWindow.unregister_hotkey(0u64, HOTKEY_ID)
     let vk = state_get(state, 9u64).to_u32()
-    if state_get(state, 0u64) == 3u64 && vk != 0u32 { state_set(state, 15u64, if WinWindow.register_hotkey(0u64, HOTKEY_ID, MOD_NOREPEAT, vk) != 0i32 { 1u64 } else { 0u64 }) }
+    if state_get(state, 0u64) == 3u64 && vk != 0u32 && state_get(state, 16u64) == 0u64 { state_set(state, 15u64, if WinWindow.register_hotkey(0u64, HOTKEY_ID, MOD_NOREPEAT, vk) != 0i32 { 1u64 } else { 0u64 }) }
 }
 
 /// Windows accepted the key as a hotkey too (false: another program has it).
@@ -1240,6 +1245,12 @@ pub fn Window.poll_event(mut w: Window) -> Event needs { WinWindow } {
         if m == WM_HOTKEY || m == APP_HOOK_HOTKEY { w.by_way = msg.w; return .Hotkey }
         if m == RELAY_RESUMED { return .Resumed }
         if m == APP_SHOW { return .ShowRequested }
+        if m == APP_LEND {
+            state_set(w.state, 16u64, msg.w & 1u64)
+            let thread = state_get(w.state, 14u64).to_u32()
+            if thread != 0u32 { let _ = WinWindow.post_thread(thread, KEY_LENT, 0u64, 0i64) }
+            continue
+        }
         if m == APP_QUIT { return .Quit }
         if m == heimdall_blood.access.TAKE { return .Take(msg.w, msg.l != 0i64) }
         if m == heimdall_blood.access.WRITE { return .Write(msg.w) }

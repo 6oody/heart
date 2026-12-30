@@ -13,6 +13,10 @@ namespace heimdall_blood.key
 pub shareable extern service Key {
     @c_symbol("heart_front_changed") fn p_front() -> std.ffi.CFn<fn(u64, u32, u64, i32, i32, u32, u32) -> ()>;
     fn watch(low: u32, high: u32, module: u64, call: u64, process: u32, thread: u32, flags: u32) -> u64 = "SetWinEventHook";
+    fn thread() -> u32 = "GetCurrentThreadId";
+    fn post_thread(thread: u32, m: u32, w: u64, l: i64) -> i32 = "PostThreadMessageW";
+    fn timer(h: u64, id: u64, ms: u32, call: u64) -> u64 = "SetTimer";
+    fn no_timer(h: u64, id: u64) -> i32 = "KillTimer";
     fn front() -> u64 = "GetForegroundWindow";
     fn owner(h: u64, @ptr mut process: [u32]) -> u32 = "GetWindowThreadProcessId";
     fn open(access: u32, inherit: i32, process: u32) -> u64 = "OpenProcess";
@@ -70,23 +74,39 @@ fn above_us(h: u64) -> bool needs { Key } {
 }
 
 // Ordinary programs keep Heart's own hook, which leaves number-pad Home alone.
-fn choose() needs { Key } {
-    if above_us(Key.front()) { let _ = Key.take_key(0u64, 1i32, MOD_NOREPEAT, HOME) } else { let _ = Key.leave_key(0u64, 1i32) }
+// Only one program can hold a hotkey, so Heart lends its own meanwhile.
+// False when it has not let go yet.
+fn choose(name: [u16]) -> bool needs { Key } {
+    let heart = Key.find(name, 0u64)
+    let above = heart != 0u64 && above_us(Key.front())
+    if heart != 0u64 { let _ = Key.post(heart, heimdall_blood.win_window.APP_LEND, if above { 1u64 } else { 0u64 }, 0i64) }
+    let _ = Key.leave_key(0u64, 1i32)
+    !above || Key.take_key(0u64, 1i32, MOD_NOREPEAT, HOME) != 0i32
 }
 
+// Thread message: another program came to the front.
+const CHANGED: u32 = 0x8001u32
+
 @c_fn("heart_front_changed")
-fn on_front(_hook: u64, _event: u32, _h: u64, _object: i32, _child: i32, _thread: u32, _time: u32) needs { Key } { choose() }
+fn on_front(_hook: u64, _event: u32, _h: u64, _object: i32, _child: i32, _thread: u32, _time: u32) needs { Key } { let _ = Key.post_thread(Key.thread(), CHANGED, 0u64, 0i64) }
 
 /// The helper itself; runs until the service or the session ends.
 pub fn listen(class_name: str) -> u8 needs { Key } {
     // EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT: called on this thread.
     if Key.watch(3u32, 3u32, 0u64, Key.p_front().raw(), 0u32, 0u32, 0u32) == 0u64 { return 1u8 }
-    choose()
-    let _ = Key.give_back(Key.me())
     let name = wide(class_name)
+    let _ = Key.post_thread(Key.thread(), CHANGED, 0u64, 0i64)
+    let _ = Key.give_back(Key.me())
+    let tries = 0u32
     let msg: [u64; 6] = [0u64; 6]
     while Key.next(mut msg, 0u64, 0u32, 0u32) > 0i32 {
-        if (msg[1] & 0xffffffffu64) != 0x312u64 { continue }
+        let m = (msg[1] & 0xffffffffu64).to_u32()
+        if m == CHANGED || m == 0x113u32 {
+            if m == CHANGED { tries = 0u32 } else { let _ = Key.no_timer(0u64, msg[2]) }
+            // Another program may own Home for good: stop asking after a while.
+            if !choose(name.view_of()) && tries < 20u32 { tries += 1u32; let _ = Key.timer(0u64, 0u64, 15u32 * tries, 0u64) }
+        }
+        if m != 0x312u32 { continue }
         let h = Key.find(name.view_of(), 0u64)
         if h == 0u64 { continue }
         // The key gave this process the right to bring a window forward.
@@ -103,6 +123,8 @@ pub struct Helper {
     job: u64 = 0u64
     process: u64 = 0u64
     session: u32 = 0xffffffffu32
+    // Why there is none, for the service's log.
+    pub why: str = ""
 }
 
 /// Start the helper after someone signs in, or again if it ended. True when
@@ -110,7 +132,7 @@ pub struct Helper {
 pub fn Helper.keep(mut k: Helper, exe: str) -> bool needs { Key } {
     let session = Key.console_session()
     // Session 0 is the services' own; there is no screen in it.
-    if session == 0u32 || session == 0xffffffffu32 { return false }
+    if session == 0u32 || session == 0xffffffffu32 { k.why = "nobody at the screen (session $session)"; return false }
     if k.process != 0u64 {
         if k.session == session && Key.wait(k.process, 0u32) == 258u32 { return false }
         let _ = Key.stop(k.process, 0u32)
@@ -118,7 +140,7 @@ pub fn Helper.keep(mut k: Helper, exe: str) -> bool needs { Key } {
         k.process = 0u64
     }
     let token: [u64; 1] = [0u64]
-    if Key.person(session, mut token) == 0i32 { return false }
+    if Key.person(session, mut token) == 0i32 { k.why = "nobody signed in to session $session"; return false }
     defer { let _ = Key.close(token[0]) }
     // TokenElevationType: 3 = a limited token with a full one linked to it.
     let kind: [u32; 1] = [0u32]
@@ -131,13 +153,13 @@ pub fn Helper.keep(mut k: Helper, exe: str) -> bool needs { Key } {
         // Already an administrator's token, or a person who has none to use.
         let up: [u32; 1] = [0u32]
         let _ = Key.token_u32(token[0], 20u32, mut up, 4u32, mut got)
-        if up[0] == 0u32 { return false }
+        if up[0] == 0u32 { k.why = "the person is not an administrator"; return false }
     }
     let own: [u64; 1] = [0u64]
     // MAXIMUM_ALLOWED, SecurityImpersonation, TokenPrimary
     let ok = Key.copy_token(if full[0] != 0u64 { full[0] } else { token[0] }, 0x2000000u32, 0u64, 2i32, 1i32, mut own)
     if full[0] != 0u64 { let _ = Key.close(full[0]) }
-    if ok == 0i32 { return false }
+    if ok == 0i32 { k.why = "no usable token"; return false }
     defer { let _ = Key.close(own[0]) }
     if k.job == 0u64 {
         // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: it never outlives the service.
@@ -157,7 +179,8 @@ pub fn Helper.keep(mut k: Helper, exe: str) -> bool needs { Key } {
     // The service's own environment and folder: nothing in them comes from
     // the person's account. CREATE_NO_WINDOW | CREATE_SUSPENDED not needed.
     let started = Key.start_as(own[0], wide(exe).view_of(), wide("\"$exe\" --key").view_of(), 0u64, 0u64, 0i32, 0x08000000u32, 0u64, wide(exe[0u64..cut]).view_of(), how, mut made) != 0i32
-    if !started { return false }
+    if !started { k.why = "could not start"; return false }
+    k.why = ""
     let _ = Key.join(k.job, made[0])
     let _ = Key.close(made[1])
     k.process = made[0]

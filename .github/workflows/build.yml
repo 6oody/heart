@@ -60,7 +60,7 @@ jobs:
           $ErrorActionPreference='Continue'
           powershell -NoProfile -ExecutionPolicy Bypass -File tools/reader.ps1 (Resolve-Path world/heart.exe).Path 2>&1 | Tee-Object shots/reader.txt; $a=$LASTEXITCODE
           powershell -NoProfile -ExecutionPolicy Bypass -File tools/nvda.ps1 (Resolve-Path world/heart.exe).Path (Resolve-Path shots).Path 2>&1 | Tee-Object shots/nvda.txt; exit ($a+$LASTEXITCODE)
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v6
         if: always() && steps.build.outcome == 'success'
         with: { name: shots, path: shots/ }
       - name: Checksums
@@ -70,7 +70,7 @@ jobs:
           $f=Get-Item dist/heart.exe; $ver=[regex]::Match((Get-Content app/prefs.blood -Raw),'VERSION: str = "([^"]+)"').Groups[1].Value
           [IO.File]::WriteAllText("$pwd/dist/latest.txt","$ver`n$($f.Length)`n$((Get-FileHash $f).Hash.ToLower())`n")
           Move-Item SHA256SUMS.txt dist/; Get-Content dist/SHA256SUMS.txt
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v6
         with: { name: heart, path: dist/ }
   # Pictures and logs of the newest run, for looking at them without signing in.
   results:
@@ -80,7 +80,7 @@ jobs:
     permissions: { contents: write }
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v6
         with: { name: shots, path: shots }
       - run: |
           git config user.name github-actions; git config user.email 41898282+github-actions[bot]@users.noreply.github.com
@@ -95,7 +95,7 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v6
         with: { name: heart, path: dist }
       - name: The tag must be the version in the source
         run: |
