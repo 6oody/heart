@@ -29,6 +29,8 @@ Rename-Item $new "heart-e2e-renamed-$PID.txt"
 Check 'follows a rename' (Wait-For 30 { (Find "heart-e2e-renamed-$PID") -eq 1 -and (Find "heart-e2e-marker-$PID") -eq 0 })
 Remove-Item "C:\heart-e2e-renamed-$PID.txt"
 Check 'forgets a deleted file' (Wait-For 30 { (Find "heart-e2e-renamed-$PID") -eq 0 })
+Check 'service keeps its Home key helper in the signed-in session' (Wait-For 45 { @(Get-Process heart-indexer | Where-Object SessionId -ne 0).Count -eq 1 })
+"::notice::sessions: $((Get-Process heart-indexer | ForEach-Object { "$($_.SessionId):$([math]::Round($_.PrivateMemorySize64/1MB,1))MB" }) -join ' ')"
 # Home, through Windows and the real hook
 $t=(& "$PSScriptRoot\home.ps1" $exe $Out) -join "`n"; $t; "::notice::$($t -replace '\r?\n',' / ')"
 Check 'Home opens and closes, 4 of 4' ($t -match 'Home opens/closes' -and $t -notmatch 'FAIL' -and $t -match 'alive=True')

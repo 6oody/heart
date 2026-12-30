@@ -3056,7 +3056,7 @@ pub fn run() -> u8
                 } else if l.visible {
                     hide_window(mut w, mut l)
                 } else {
-                    l.by = if w.by_system { "hotkey from windows" } else { "hotkey" }
+                    l.by = if w.by_way == 1u64 { "hotkey from windows" } else if w.by_way == 2u64 { "hotkey from helper" } else { "hotkey" }
                     show_window(mut w, mut l)
                 }
             },

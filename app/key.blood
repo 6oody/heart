@@ -1,0 +1,166 @@
+namespace heimdall_blood.key
+
+// Home while an administrator program is in front.
+//
+// Windows hides the keyboard from ordinary programs then: neither Heart's hook
+// nor its hotkey hears anything. The search service, which an administrator
+// installed, therefore keeps one small helper (`--key`) with the person's own
+// administrator rights. It asks Windows for the bare Home key and nothing
+// else, only while an administrator program is in front, and tells Heart. It
+// has no keyboard hook, so it cannot see other keys, and it has no window or
+// pipe, so other programs have no way to talk to it.
+
+pub shareable extern service Key {
+    @c_symbol("heart_front_changed") fn p_front() -> std.ffi.CFn<fn(u64, u32, u64, i32, i32, u32, u32) -> ()>;
+    fn watch(low: u32, high: u32, module: u64, call: u64, process: u32, thread: u32, flags: u32) -> u64 = "SetWinEventHook";
+    fn front() -> u64 = "GetForegroundWindow";
+    fn owner(h: u64, @ptr mut process: [u32]) -> u32 = "GetWindowThreadProcessId";
+    fn open(access: u32, inherit: i32, process: u32) -> u64 = "OpenProcess";
+    fn token_of(process: u64, access: u32, @ptr mut token: [u64]) -> i32 = "OpenProcessToken";
+    fn token_u32(token: u64, class: u32, @ptr mut into: [u32], n: u32, @ptr mut got: [u32]) -> i32 = "GetTokenInformation";
+    fn token_u64(token: u64, class: u32, @ptr mut into: [u64], n: u32, @ptr mut got: [u32]) -> i32 = "GetTokenInformation";
+    fn close(h: u64) -> i32 = "CloseHandle";
+    fn take_key(h: u64, id: i32, mods: u32, vk: u32) -> i32 = "RegisterHotKey";
+    fn leave_key(h: u64, id: i32) -> i32 = "UnregisterHotKey";
+    fn next(@ptr mut msg: [u64], h: u64, low: u32, high: u32) -> i32 = "GetMessageW";
+    fn find(@ptr class: [u16], title: u64) -> u64 = "FindWindowW";
+    fn post(h: u64, m: u32, w: u64, l: i64) -> i32 = "PostMessageW";
+    fn let_front(process: u32) -> i32 = "AllowSetForegroundWindow";
+    fn give_back(process: u64) -> i32 = "K32EmptyWorkingSet";
+    fn me() -> u64 = "GetCurrentProcess";
+
+    // The service's side.
+    fn console_session() -> u32 = "WTSGetActiveConsoleSessionId";
+    fn person(session: u32, @ptr mut token: [u64]) -> i32 = "WTSQueryUserToken";
+    fn copy_token(token: u64, access: u32, security: u64, level: i32, kind: i32, @ptr mut out: [u64]) -> i32 = "DuplicateTokenEx";
+    fn start_as(token: u64, @ptr exe: [u16], @ptr line: [u16], p: u64, t: u64, inherit: i32, flags: u32, env: u64, @ptr dir: [u16], @ptr how: [u64], @ptr mut out: [u64]) -> i32 = "CreateProcessAsUserW";
+    fn job(security: u64, name: u64) -> u64 = "CreateJobObjectW";
+    fn job_rules(job: u64, class: i32, @ptr rules: [u64], n: u32) -> i32 = "SetInformationJobObject";
+    fn join(job: u64, process: u64) -> i32 = "AssignProcessToJobObject";
+    fn wait(h: u64, ms: u32) -> u32 = "WaitForSingleObject";
+    fn stop(process: u64, code: u32) -> i32 = "TerminateProcess";
+    fn heap() -> u64 = "GetProcessHeap";
+    fn alloc(heap: u64, flags: u32, n: u64) -> u64 = "HeapAlloc";
+    fn put16(to: u64, @ptr from: [u16], n: u64) -> u64 = "memcpy";
+}
+
+const HOME: u32 = 0x24u32
+const MOD_NOREPEAT: u32 = 0x4000u32
+
+fn wide(t: str) -> Vec<u16> { std.sys.utf8_to_utf16_nul(t) }
+
+// Does this window's program run as administrator (or higher)?
+fn above_us(h: u64) -> bool needs { Key } {
+    if h == 0u64 { return false }
+    let id: [u32; 1] = [0u32]
+    let _ = Key.owner(h, mut id)
+    if id[0] == 0u32 { return false }
+    // PROCESS_QUERY_LIMITED_INFORMATION, TOKEN_QUERY, TokenElevation
+    let process = Key.open(0x1000u32, 0i32, id[0])
+    if process == 0u64 { return true }
+    let token: [u64; 1] = [0u64]
+    let up: [u32; 1] = [1u32]
+    let got: [u32; 1] = [0u32]
+    if Key.token_of(process, 8u32, mut token) != 0i32 {
+        let _ = Key.token_u32(token[0], 20u32, mut up, 4u32, mut got)
+        let _ = Key.close(token[0])
+    }
+    let _ = Key.close(process)
+    up[0] != 0u32
+}
+
+// Ordinary programs keep Heart's own hook, which leaves number-pad Home alone.
+fn choose() needs { Key } {
+    if above_us(Key.front()) { let _ = Key.take_key(0u64, 1i32, MOD_NOREPEAT, HOME) } else { let _ = Key.leave_key(0u64, 1i32) }
+}
+
+@c_fn("heart_front_changed")
+fn on_front(_hook: u64, _event: u32, _h: u64, _object: i32, _child: i32, _thread: u32, _time: u32) needs { Key } { choose() }
+
+/// The helper itself; runs until the service or the session ends.
+pub fn listen(class_name: str) -> u8 needs { Key } {
+    // EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT: called on this thread.
+    if Key.watch(3u32, 3u32, 0u64, Key.p_front().raw(), 0u32, 0u32, 0u32) == 0u64 { return 1u8 }
+    choose()
+    let _ = Key.give_back(Key.me())
+    let name = wide(class_name)
+    let msg: [u64; 6] = [0u64; 6]
+    while Key.next(mut msg, 0u64, 0u32, 0u32) > 0i32 {
+        if (msg[1] & 0xffffffffu64) != 0x312u64 { continue }
+        let h = Key.find(name.view_of(), 0u64)
+        if h == 0u64 { continue }
+        // The key gave this process the right to bring a window forward.
+        let id: [u32; 1] = [0u32]
+        let _ = Key.owner(h, mut id)
+        let _ = Key.let_front(id[0])
+        let _ = Key.post(h, heimdall_blood.win_window.APP_HOOK_HOTKEY, 2u64, 0i64)
+    }
+    0u8
+}
+
+/// What the service keeps running for the person at the screen.
+pub struct Helper {
+    job: u64 = 0u64
+    process: u64 = 0u64
+    session: u32 = 0xffffffffu32
+}
+
+/// Start the helper after someone signs in, or again if it ended. True when
+/// a new one was started.
+pub fn Helper.keep(mut k: Helper, exe: str) -> bool needs { Key } {
+    let session = Key.console_session()
+    // Session 0 is the services' own; there is no screen in it.
+    if session == 0u32 || session == 0xffffffffu32 { return false }
+    if k.process != 0u64 {
+        if k.session == session && Key.wait(k.process, 0u32) == 258u32 { return false }
+        let _ = Key.stop(k.process, 0u32)
+        let _ = Key.close(k.process)
+        k.process = 0u64
+    }
+    let token: [u64; 1] = [0u64]
+    if Key.person(session, mut token) == 0i32 { return false }
+    defer { let _ = Key.close(token[0]) }
+    // TokenElevationType: 3 = a limited token with a full one linked to it.
+    let kind: [u32; 1] = [0u32]
+    let got: [u32; 1] = [0u32]
+    let _ = Key.token_u32(token[0], 18u32, mut kind, 4u32, mut got)
+    let full: [u64; 1] = [0u64]
+    if kind[0] == 3u32 {
+        if Key.token_u64(token[0], 19u32, mut full, 8u32, mut got) == 0i32 { return false }
+    } else {
+        // Already an administrator's token, or a person who has none to use.
+        let up: [u32; 1] = [0u32]
+        let _ = Key.token_u32(token[0], 20u32, mut up, 4u32, mut got)
+        if up[0] == 0u32 { return false }
+    }
+    let own: [u64; 1] = [0u64]
+    // MAXIMUM_ALLOWED, SecurityImpersonation, TokenPrimary
+    let ok = Key.copy_token(if full[0] != 0u64 { full[0] } else { token[0] }, 0x2000000u32, 0u64, 2i32, 1i32, mut own)
+    if full[0] != 0u64 { let _ = Key.close(full[0]) }
+    if ok == 0i32 { return false }
+    defer { let _ = Key.close(own[0]) }
+    if k.job == 0u64 {
+        // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: it never outlives the service.
+        k.job = Key.job(0u64, 0u64)
+        let rules: [u64; 18] = [0u64; 18]
+        rules[2] = 0x2000u64
+        let _ = Key.job_rules(k.job, 9i32, rules, 144u32)
+    }
+    let desk = wide("winsta0\\default")
+    let at = Key.alloc(Key.heap(), 8u32, 64u64)
+    if at == 0u64 { return false }
+    let _ = Key.put16(at, desk.view_of(), desk.len() * 2u64)
+    let how: [u64; 13] = [104u64, 0u64, at, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let made: [u64; 3] = [0u64, 0u64, 0u64]
+    let cut = exe.len()
+    while cut > 3u64 && exe.byte(cut - 1u64) != 92u8 { cut -= 1u64 }
+    // The service's own environment and folder: nothing in them comes from
+    // the person's account. CREATE_NO_WINDOW | CREATE_SUSPENDED not needed.
+    let started = Key.start_as(own[0], wide(exe).view_of(), wide("\"$exe\" --key").view_of(), 0u64, 0u64, 0i32, 0x08000000u32, 0u64, wide(exe[0u64..cut]).view_of(), how, mut made) != 0i32
+    if !started { return false }
+    let _ = Key.join(k.job, made[0])
+    let _ = Key.close(made[1])
+    k.process = made[0]
+    k.session = session
+    true
+}

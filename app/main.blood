@@ -66,12 +66,15 @@ pub fn main() -> u8 needs { std.sys.Env } {
         heimdall_blood.work.Threads,
         heimdall_blood.access.Access,
         heimdall_blood.uia.Uia,
+        heimdall_blood.key.Key,
         heimdall_blood.setup.Setup,
     } {
         for arg in args {
             if arg == "--service" {
                 return if heimdall_blood.win_index.service_run() { 0u8 } else { 1u8 }
             }
+            // Tests give the helper a trial window to serve.
+            if arg == "--key" { return heimdall_blood.key.listen(if args.contains("--trial") { heimdall_blood.win_window.TRIAL_CLASS } else { "HeartWindow" }) }
             if arg == "--install-service" { return heimdall_blood.win_index.service_install().to_u8() }
             if arg == "--uninstall-service" {
                 return if heimdall_blood.win_index.service_uninstall() { 0u8 } else { 1u8 }

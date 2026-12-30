@@ -61,8 +61,13 @@ Start-Trial -Medium
 $np=Get-Process -Id ([W]::Medium("$env:SystemRoot\System32\charmap.exe")); Start-Sleep 3; $np.Refresh(); $nh=$np.MainWindowHandle; [void][W]::SetForegroundWindow($nh); Start-Sleep -Milliseconds 500
 $r=OpenClose 'ordinary'; Check 'Home over an ordinary program, both without administrator rights' ($r -like 'opened=True front=True closed=True*') "$r in front before: $($nh -ne 0)"
 Stop-Process -Id $np.Id -ErrorAction SilentlyContinue
+# Windows keeps the key from Heart here; the service's helper hands it over.
 $f=Form 'Administrator program' $false
-$r=OpenClose 'admin'; Check 'Home over an administrator program' ($r -like 'opened=True front=True closed=True*') $r; $f.Close()
-Get-Content $log -Tail 4 | ForEach-Object { "      $_" }
-Stop-Process -Id $p.Id
+$r=OpenClose 'admin-alone'; "      without the helper: $r"
+$k=Start-Process $Exe '--key --trial' -PassThru -WindowStyle Hidden; Start-Sleep 2
+$r=OpenClose 'admin'; Check 'Home over an administrator program' ($r -like 'opened=True front=True closed=True by=hotkey from helper*') $r; $f.Close()
+$np=Get-Process -Id ([W]::Medium("$env:SystemRoot\System32\charmap.exe")); Start-Sleep 3; $np.Refresh(); [void][W]::SetForegroundWindow($np.MainWindowHandle); Start-Sleep -Milliseconds 500
+$r=OpenClose 'ordinary-again'; Check 'the helper steps aside for ordinary programs' ($r -like 'opened=True front=True closed=True by=hotkey') $r
+$k.Refresh(); "      helper private $([math]::Round($k.PrivateMemorySize64/1MB,1)) MB, resident $([math]::Round($k.WorkingSet64/1MB,1)) MB, cpu $($k.CPU) s"
+Stop-Process -Id $np.Id,$k.Id,$p.Id -ErrorAction SilentlyContinue
 "$script:bad failed"; if($script:bad){ exit 1 }

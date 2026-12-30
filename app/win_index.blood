@@ -981,7 +981,7 @@ fn answer(disks: Vec<Disk>, ask: [u8]) -> Vec<u8> needs { WinIndex, std.Unsafe, 
 
 /// Load or build every fixed drive's index in `folder`, then answer searches
 /// until `stop` is signalled.
-fn serve(folder: str, name: str, stop: u64) -> bool needs { WinIndex, std.Unsafe, heimdall_blood.store.Mem } {
+fn serve(folder: str, name: str, stop: u64) -> bool needs { WinIndex, std.Unsafe, heimdall_blood.store.Mem, heimdall_blood.key.Key } {
     let .Some(sv) = Server.new(name, stop) else { return false }
     service_log("start ${heimdall_blood.prefs.VERSION}")
     let disks: Vec<Disk> = []
@@ -1017,7 +1017,13 @@ fn serve(folder: str, name: str, stop: u64) -> bool needs { WinIndex, std.Unsafe
     }
     let followed: u64 = 0u64
     let trimmed = false
+    let helper = heimdall_blood.key.Helper {}
+    let helped: u64 = 0u64
     while !sv.stopping() {
+        if !testing && since(helped) > 4000u64 {
+            if helper.keep(own_path()) { service_log("Home key helper started") }
+            helped = WinIndex.ticks()
+        }
         if sv.poll(disks, if trimmed && !testing { 30000u32 } else if testing { 200u32 } else { 5000u32 }) { trimmed = false }
         if since(followed) > 1500u64 {
             // After the answer, not before it: a search never waits on this.
@@ -1063,7 +1069,7 @@ fn serve(folder: str, name: str, stop: u64) -> bool needs { WinIndex, std.Unsafe
 
 /// `heart.exe index-serve <folder>`: the server in a console, on the test
 /// pipe, with whatever index files are in the folder.
-pub fn serve_console(folder: str) -> bool needs { WinIndex, std.Unsafe, heimdall_blood.store.Mem } {
+pub fn serve_console(folder: str) -> bool needs { WinIndex, std.Unsafe, heimdall_blood.store.Mem, heimdall_blood.key.Key } {
     serve(folder, TEST_PIPE_NAME, 0u64)
 }
 
@@ -1336,10 +1342,10 @@ fn on_service_control(control: u32, _event: u32, _data: u64, context: u64) -> u3
 
 @c_fn("heimdall_blood_service_main")
 fn on_service_main(_argc: u32, _argv: u64) {
-    provide { std.Unsafe } { provide { WinIndex, heimdall_blood.store.Mem } { service_body() } }
+    provide { std.Unsafe } { provide { WinIndex, heimdall_blood.store.Mem, heimdall_blood.key.Key } { service_body() } }
 }
 
-fn service_body() needs { WinIndex, std.Unsafe, heimdall_blood.store.Mem } {
+fn service_body() needs { WinIndex, std.Unsafe, heimdall_blood.store.Mem, heimdall_blood.key.Key } {
     let cell = cell_new(3u64)
     if cell == 0u64 { return }
     let stop = WinIndex.create_event(.None, 1i32, 0i32, 0u64)
