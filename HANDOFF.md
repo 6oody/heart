@@ -91,14 +91,15 @@ it with `schtasks /run /tn HeartLaunch`. After a change to the service, also run
 - **Testing inside packaged apps.** A shell inside an MSIX app (such as Claude) sees a private copy of
   `%APPDATA%`; Heart started from there does not touch the real one.
 
-## State on the owner's PC (30 Dec 2026)
+## State (30 Dec 2026)
 
-- Heart 0.3.1 installed and running (the service is still the 0.3.0 build, which has not changed since); `HeartIndexer` runs from Program Files. `HeimdallIndexer` is removed.
-- 4.33 million files on 5 drives; service 14.7 MB private when idle. Created, renamed and deleted files
-  were checked live on H: and I:.
-- 48 unit tests, the self-test and the off-screen glass tests pass.
-- Home opens and closes a trial instance through the real hook (`tools/home.ps1`).
-- Self-update has not run end to end yet: it needs a release newer than 0.3.1.
+- Published: 0.3.3, built, tested, installed and uninstalled by GitHub before release.
+- The owner's PC still runs 0.3.1 with the first service build. Settings, Software Update installs 0.3.3;
+  after that Settings, File Search updates the service (Windows asks).
+- Self-update was run for real on separate copies: 0.3.1 to 0.3.2 and 0.3.2 to 0.3.3 (`tools/update.ps1`).
+- Home passes `tools/home.ps1` here and on GitHub's machine. The owner has not confirmed a press yet.
+- Benchmarks and gaps: `docs/BENCHMARKS.md`. 52 unit tests.
+- Tried and rejected: keeping the graphics driver loaded while hidden (30 ms faster, 35 MB more).
 
 ## Open
 
