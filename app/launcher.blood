@@ -2834,6 +2834,43 @@ priv fn mem_test(software: bool) -> u8
     0u8
 }
 
+// One window that moves between screens of different scales, as the panel does
+// from one opening to the next.
+priv fn scale_test() -> u8
+    needs {
+        heimdall_blood.work.Threads,
+        std.sys.Stdio,
+        std.sys.Fs,
+        heimdall_blood.win_window.WinWindow,
+        heimdall_blood.win_apps.WinApps,
+        heimdall_blood.win_sys.WinSys,
+    }
+{
+    let w = heimdall_blood.win_window.create(WIDTH + MARGIN * 2i32, WINDOW_H)
+    let l = synthetic_state()
+    l.light = true
+    l.accent = heimdall_blood.win_window.rgb(0u32, 122u32, 255u32)
+    l.query = "o"
+    refresh_synthetic(mut l)
+    let bad = 0u8
+    for dpi in [96u32, 120u32, 144u32, 168u32, 192u32, 96u32, 192u32, 120u32] {
+        w.force_dpi = dpi
+        w.center_on_cursor_monitor()
+        w.capture_glass(l.light, false)
+        let a = std.perf.now_ns()
+        render(mut w, mut l)
+        let b = std.perf.now_ns()
+        for _ in 0u64..30u64 { render(mut w, mut l) }
+        let c = std.perf.now_ns()
+        print_line("dpi=$dpi size=${w.width}x${w.height} software=${w.software} state=${w.gpu_state} fail=${w.gpu_fail} first=${(b - a) / 100000u64} frame=${(c - b) / 3000000u64} (0.1 ms)\n")
+        if w.gpu_state != 2i32 || w.width != 760i32 * dpi.to_i32() / 96i32 { bad = 1u8 }
+        w.free_surfaces()
+        w.gpu_idle()
+    }
+    w.destroy()
+    bad
+}
+
 // `heart.exe try <query>`: the real panel on the real screen with real apps
 // and files, without the hotkey, tray or single-instance claim. Opens it
 // three times (bar, query, query again), prints timings and exits.
@@ -2910,7 +2947,7 @@ pub fn run() -> u8
     // GUI-subsystem exe: CLI modes borrow the parent terminal console
     // (no console window is ever created for the launcher itself).
     for arg in args {
-        if arg == "selftest" || arg == "--selftest" || arg == "pipe-test" || arg == "toggle-test" || arg == "mem-test" || arg == "core-bench" || arg == "glass-test" || arg == "glass-test-dark" || arg.starts_with("glass-test-1") || arg == "glass-test-blue" || arg == "glass-test-orange" || arg == "glass-test-spotlight" {
+        if arg == "selftest" || arg == "--selftest" || arg == "pipe-test" || arg == "toggle-test" || arg == "mem-test" || arg == "scale-test" || arg == "core-bench" || arg == "glass-test" || arg == "glass-test-dark" || arg.starts_with("glass-test-1") || arg == "glass-test-blue" || arg == "glass-test-orange" || arg == "glass-test-spotlight" {
             let _ = heimdall_blood.win_window.attach_parent_console()
         }
     }
@@ -2918,6 +2955,7 @@ pub fn run() -> u8
         if arg == "selftest" || arg == "--selftest" { return selftest() }
         if arg == "--background" { background = true }
         if arg == "toggle-test" { return toggle_test() }
+        if arg == "scale-test" { return scale_test() }
         if arg == "mem-test" { return mem_test(args.contains("software")) }
         if arg == "glass-test" { return glass_test(false, 0u32) }
         if arg == "glass-test-120" { return glass_test(false, 120u32) }

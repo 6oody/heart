@@ -2781,7 +2781,7 @@ fn Window.gpu_present(mut w: Window, upload: bool) -> bool needs { WinWindow, he
         w.gpu_staging = 0u64
         w.gpu_content_tex = 0u64
         w.gpu_content_srv = 0u64
-        if w.gpu_swap != 0u64 { let _ = heimdall_blood.win_apps.WinApps.com_resize(gpu_slot(w.gpu_swap, 12u64), w.gpu_swap, 2u32, w.width.to_u32(), w.height.to_u32(), 87u32, 0u32) }
+        if w.gpu_swap != 0u64 { let _ = heimdall_blood.win_apps.WinApps.com_resize(gpu_slot(w.gpu_swap, 13u64), w.gpu_swap, 2u32, w.width.to_u32(), w.height.to_u32(), 87u32, 0u32) }
         w.gpu_w = w.width
         w.gpu_h = w.height
     }

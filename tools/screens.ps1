@@ -41,9 +41,9 @@ $want=100,125,150,200,100; for($i=0;$i -lt [D]::Screens().Count;$i++){ "scale ${
 $all=[D]::Screens(); "screens: $(($all | ForEach-Object { $_ -join ',' }) -join ' | ')"
 Check 'more than one screen to test on' ($all.Count -gt 1) "$($all.Count)"
 Check 'different scales to test' (@($all | ForEach-Object { $_[4] } | Sort-Object -Unique).Count -gt 1) (($all | ForEach-Object { $_[4] }) -join ' ')
-$p=Start-Process $Exe '--trial --background' -PassThru; Start-Sleep 4; $h=[Away]::Trial($p.Id); $n=0
+$p=Start-Process $Exe '--trial --background' -PassThru -RedirectStandardError "$Out\screens-err.txt"; Start-Sleep 4; $h=[Away]::Trial($p.Id); $n=0
 function Tap{ [void][Away]::PostMessage($h,0x8003,[IntPtr]0,[IntPtr]0) }
-foreach($s in $all+@(,$all[0])){ $n++; [void][D]::SetCursorPos([int](($s[0]+$s[2])/2),[int]($s[3]-60)); Start-Sleep -Milliseconds 300; Tap; Start-Sleep -Milliseconds 900
+foreach($s in $all+@(,$all[0])){ $n++;if($p.HasExited){ Check 'Heart still runs' $false "exit $($p.ExitCode)"; Get-Content "$Out\screens-err.txt" -TotalCount 12; break }; [void][D]::SetCursorPos([int](($s[0]+$s[2])/2),[int]($s[3]-60)); Start-Sleep -Milliseconds 300; Tap; Start-Sleep -Milliseconds 900
   foreach($c in 'no'.ToCharArray()){ [void][Away]::PostMessage($h,0x102,[IntPtr][int]$c,[IntPtr]0) }; Start-Sleep 2
   $r=New-Object D+R; [void][D]::GetWindowRect($h,[ref]$r); $dpi=[D]::GetDpiForWindow($h); $mid=[int](($s[0]+$s[2])/2)
   Check "screen $n, $([int]($s[4]*100/96))%" ([Away]::IsWindowVisible($h) -and $dpi -eq $s[4] -and [math]::Abs(($r.L+$r.Rt)/2-$mid) -le 2 -and ($r.Rt-$r.L) -eq [int][math]::Floor(760*$s[4]/96) -and $r.T -ge $s[1]) "window $($r.L),$($r.T) $($r.Rt-$r.L)x$($r.B-$r.T) dpi $dpi on $($s -join ',')"
