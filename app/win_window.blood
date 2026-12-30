@@ -1265,7 +1265,13 @@ pub fn Window.poll_event(mut w: Window) -> Event needs { WinWindow } {
         if m == RELAY_FOCUS_GAINED { return .FocusGained }
         if m == RELAY_CLOSE { return .Close }
         if m == RELAY_DESTROYED { return .Quit }
-        if m == RELAY_DPI { w.dpi = msg.w.to_u32(); return .DpiChanged(msg.w.to_u32()) }
+        if m == RELAY_DPI {
+            // Our own move to a screen with another scale says so too, after
+            // the panel is already drawn for it; hiding then would undo the open.
+            if msg.w.to_u32() == w.dpi { continue }
+            w.dpi = msg.w.to_u32()
+            return .DpiChanged(msg.w.to_u32())
+        }
         if m == RELAY_DISPLAY { return .DisplayChanged }
         if m == RELAY_TASKBAR { return .TaskbarCreated }
         if m == RELAY_TRAY { return w.tray_event(msg.l) }
