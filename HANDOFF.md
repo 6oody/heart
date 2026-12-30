@@ -113,7 +113,7 @@ it with `schtasks /run /tn HeartLaunch`. After a change to the service, also run
 - `tools/aside.ps1` runs a test on a hidden desktop, `away.ps1` waits until nobody uses the PC. Use them:
   tests must not interrupt the owner.
 - Pushes to `next` run everything without touching `main`; pictures and logs land on branch `ci-results`.
-- H: on the owner's PC is full (a write failed there). Work in `I:\heart-build\src`, copy back when done.
+- H: on the owner's PC is almost full (a write failed there). Work in `I:\heart-build\src`, copy back when done.
 
 ## Open
 

@@ -35,5 +35,20 @@
  {
   "title": "Sign the exe",
   "body": "Windows SmartScreen warns about unsigned downloads. A certificate costs money, so this waits for the owner's decision. Until then every release has SHA-256 checksums and a GitHub build attestation."
+ },
+ {
+  "title": "Search Arabic the way people type it",
+  "body": "Finished.",
+  "done": "Done in 0.3.3."
+ },
+ {
+  "title": "Actions menu for a result",
+  "body": "Finished.",
+  "done": "Done in 0.3.3."
+ },
+ {
+  "title": "Update the search service from inside Heart",
+  "body": "Finished.",
+  "done": "Done in 0.3.3."
  }
 ]
