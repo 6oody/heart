@@ -1,8 +1,8 @@
 // Heart glass.
 //
 // One full-screen triangle, one pixel shader, drawn only when something
-// changes. The desktop behind the panel is captured once per open, mip-mapped,
-// and sampled here. Everything "liquid" happens at the rim: the background is
+// changes. The desktop behind the panel is captured once per open, mip-mapped
+// and frosted into a small picture (blur), which the glass (ps) samples. Everything "liquid" happens at the rim: the background is
 // refracted outward along the panel's SDF normal, red and blue split slightly,
 // and a specular line follows a light that tracks the selection. The middle of
 // the panel stays calm so text reads cleanly.
@@ -30,7 +30,7 @@ cbuffer Params : register(b0)
     float4 uCaret;      // text caret x, y, w, h (px)
 };
 
-Texture2D    gBack : register(t0);
+Texture2D    gBack : register(t0);   // blur: the capture; ps: the frosted picture
 Texture2D    gContent : register(t1);
 SamplerState gSamp : register(s0);
 
@@ -69,7 +69,21 @@ float3 frost(float2 px, float lod)
 
 float luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
 
-float hash(float2 p) { return frac(sin(dot(p, float2(12.9898, 78.233))) * 43758.5453); }
+// One frosted pixel stands for this many screen pixels each way. The frost is
+// far softer than that, so nothing is lost, and the glass needs one fetch
+// where it used to need nine.
+static const float STEP = 8.0;
+
+// The frost, with the brightness of the wider surroundings in alpha.
+float4 blur(VSOut i) : SV_Target
+{
+    float2 px = i.pos.xy * STEP;
+    return float4(frost(px, uBlurLod), luma(gBack.SampleLevel(gSamp, px / uBackSize, uBlurLod + 2.0).rgb));
+}
+
+float4 frosted(float2 px) { return gBack.SampleLevel(gSamp, px / (ceil(uBackSize / STEP) * STEP), 0.0); }
+
+float hash(float2 p) { return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715)))); }
 
 float4 ps(VSOut i) : SV_Target
 {
@@ -81,45 +95,54 @@ float4 ps(VSOut i) : SV_Target
 
     // Soft ambient shadow plus a tight contact shadow, faded out well before
     // the edge of the window so it never shows a hard border.
-    float sd = max(sdRound(px - float2(0.0, 8.0 * uScale), c, h, uRadius), 0.0);
-    float sigma = 13.0 * uScale;
-    float shadow = exp(-sd * sd / (2.0 * sigma * sigma)) * lerp(0.20, 0.42, uDark);
-    shadow += exp(-max(d, 0.0) / (2.0 * uScale)) * lerp(0.10, 0.22, uDark);
-    float edge = min(min(px.x, px.y), min(uSize.x - px.x, uSize.y - px.y));
-    shadow *= smoothstep(0.0, 14.0 * uScale, edge);
-    shadow *= uShadow * uOpacity * (1.0 - cov);
+    float shadow = 0.0;
+    [branch] if (cov < 1.0)
+    {
+        float sd = max(sdRound(px - float2(0.0, 8.0 * uScale), c, h, uRadius), 0.0);
+        float sigma = 13.0 * uScale;
+        shadow = exp(-sd * sd / (2.0 * sigma * sigma)) * lerp(0.20, 0.42, uDark);
+        shadow += exp(-max(d, 0.0) / (2.0 * uScale)) * lerp(0.10, 0.22, uDark);
+        float edge = min(min(px.x, px.y), min(uSize.x - px.x, uSize.y - px.y));
+        shadow *= smoothstep(0.0, 14.0 * uScale, edge);
+        shadow *= uShadow * uOpacity * (1.0 - cov);
+    }
 
-    if (cov <= 0.0)
+    [branch] if (cov <= 0.0)
         return float4(0.0, 0.0, 0.0, shadow);
-
-    // Outward normal from the SDF gradient.
-    float2 e1 = float2(1.0, 0.0);
-    float2 n = float2(sdRound(px + e1.xy, c, h, uRadius) - sdRound(px - e1.xy, c, h, uRadius),
-                      sdRound(px + e1.yx, c, h, uRadius) - sdRound(px - e1.yx, c, h, uRadius));
-    n = n / max(length(n), 1e-4);
 
     float depth = max(-d, 0.0);
     float rimW = 18.0 * uScale;
     float t = saturate(1.0 - depth / rimW);
     float bend = t * t * t;
 
+    // Outward normal from the SDF gradient; only the rim bends or shines.
+    float2 n = 0.0;
+    [branch] if (t > 0.0)
+    {
+        float2 e1 = float2(1.0, 0.0);
+        n = float2(sdRound(px + e1.xy, c, h, uRadius) - sdRound(px - e1.xy, c, h, uRadius),
+                   sdRound(px + e1.yx, c, h, uRadius) - sdRound(px - e1.yx, c, h, uRadius));
+        n = n / max(length(n), 1e-4);
+    }
+
     float3 col;
     if (uBackdrop > 0.5)
     {
         // Refraction: near the rim, sample the world from beyond the edge.
         float2 sp = px + n * bend * uLens * uScale;
-        col = frost(sp, uBlurLod);
-        if (bend > 0.015)
+        float4 back = frosted(sp);
+        col = back.rgb;
+        [branch] if (bend > 0.015)
         {
             float ca = bend * 1.1 * uScale;
-            col.r = frost(sp + n * ca, uBlurLod).r;
-            col.b = frost(sp - n * ca, uBlurLod).b;
+            col.r = frosted(sp + n * ca).r;
+            col.b = frosted(sp - n * ca).b;
         }
 
         // Vibrancy, then adapt to how bright the world is right behind this
         // pixel, so the text colour never has to change.
         col = lerp(luma(col).xxx, col, 1.12);
-        float bg = luma(gBack.SampleLevel(gSamp, sp / uBackSize, uBlurLod + 2.0).rgb);
+        float bg = back.a;
         if (uDark > 0.5)
             col *= lerp(0.80, 0.30, saturate((bg - 0.12) * 1.6));
         else
@@ -141,17 +164,20 @@ float4 ps(VSOut i) : SV_Target
 
     // Light: a crisp specular line on the rim that faces the light, a dimmer
     // bounce on the far side, and a faint glow inside the bevel.
-    float facing = saturate(dot(n, uLight));
-    float away = saturate(dot(n, -uLight));
-    float line_ = 1.0 - smoothstep(0.0, 1.4 * uScale, abs(depth - 0.6 * uScale));
-    float spec = line_ * (0.10 + 0.70 * facing * facing + 0.22 * away * away * away);
-    col += spec * lerp(0.85, 0.55, uDark);
-    col += bend * (0.035 + 0.09 * facing) * lerp(1.0, 0.8, uDark);
-    if (uDark < 0.5)
+    [branch] if (t > 0.0)
     {
-        // Light theme needs a hint of edge definition against white windows.
-        float edge = 1.0 - smoothstep(0.0, 1.0 * uScale, depth);
-        col = lerp(col, col * 0.72, edge * 0.45 * (1.0 - facing));
+        float facing = saturate(dot(n, uLight));
+        float away = saturate(dot(n, -uLight));
+        float line_ = 1.0 - smoothstep(0.0, 1.4 * uScale, abs(depth - 0.6 * uScale));
+        float spec = line_ * (0.10 + 0.70 * facing * facing + 0.22 * away * away * away);
+        col += spec * lerp(0.85, 0.55, uDark);
+        col += bend * (0.035 + 0.09 * facing) * lerp(1.0, 0.8, uDark);
+        if (uDark < 0.5)
+        {
+            // Light theme needs a hint of edge definition against white windows.
+            float edge = 1.0 - smoothstep(0.0, 1.0 * uScale, depth);
+            col = lerp(col, col * 0.72, edge * 0.45 * (1.0 - facing));
+        }
     }
 
     if (uBase.a > 0.5)
@@ -173,7 +199,7 @@ float4 ps(VSOut i) : SV_Target
             // the pixel instead left halos wherever glass and base differ.
             float3 df = ct.rgb - uBase.rgb;
             float diff = max(max(abs(df.r), abs(df.g)), abs(df.b));
-            if (diff > 0.5 / 255.0)
+            [branch] if (diff > 0.5 / 255.0)
             {
                 float3 room = df > 0.0 ? 1.0 - uBase.rgb : uBase.rgb;
                 float3 need = abs(df) / max(room, 1e-3);
@@ -185,7 +211,7 @@ float4 ps(VSOut i) : SV_Target
     }
 
     // Caret: a rounded bar the app fades in and out without redrawing text.
-    if (uClip.z > 0.0 && uCaret.z > 0.0)
+    [branch] if (uClip.z > 0.0 && px.x < uCaret.x + uCaret.z + 1.0 && px.x > uCaret.x - 1.0 && uCaret.z > 0.0)
     {
         float2 half_ = uCaret.zw * 0.5;
         float cd = sdRound(px, uCaret.xy + half_, half_, half_.x);

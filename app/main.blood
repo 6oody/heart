@@ -64,6 +64,8 @@ pub fn main() -> u8 needs { std.sys.Env } {
         heimdall_blood.win_sys.WinSys,
         heimdall_blood.store.Mem,
         heimdall_blood.work.Threads,
+        heimdall_blood.access.Access,
+        heimdall_blood.uia.Uia,
         heimdall_blood.setup.Setup,
     } {
         for arg in args {

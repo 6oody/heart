@@ -154,6 +154,7 @@ const WM_MBUTTONUP: u32 = 0x0208u32
 const WM_MOUSEWHEEL: u32 = 0x020Au32
 const WM_DPICHANGED: u32 = 0x02E0u32
 const WM_HOTKEY: u32 = 0x0312u32
+const WM_GETOBJECT: u32 = 0x003Du32
 const WM_QUIT: u32 = 0x0012u32
 // Our own posted messages (WM_APP range).
 const APP_TRAY: u32 = 0x8001u32
@@ -172,6 +173,7 @@ const RELAY_DISPLAY: u32 = 0x8406u32
 const RELAY_TRAY: u32 = 0x8407u32
 const RELAY_TASKBAR: u32 = 0x8408u32
 const RELAY_DESTROYED: u32 = 0x8409u32
+const RELAY_RESUMED: u32 = 0x840Au32
 
 pub const MOD_ALT: u32 = 0x0001u32
 pub const MOD_CONTROL: u32 = 0x0002u32
@@ -274,6 +276,8 @@ pub shareable extern service WinWindow {
     fn register_hotkey(h: u64, id: i32, mods: u32, vk: u32) -> i32 = "RegisterHotKey";
     fn unregister_hotkey(h: u64, id: i32) -> i32 = "UnregisterHotKey";
     fn set_hook(kind: i32, proc: std.ffi.CFn<fn(i32, u64, i64) -> i64>, instance: u64, thread: u32) -> u64 = "SetWindowsHookExW";
+    fn unhook(hook: u64) -> i32 = "UnhookWindowsHookEx";
+    fn post_thread(thread: u32, m: u32, w: u64, l: i64) -> i32 = "PostThreadMessageW";
     fn call_next_hook(hook: u64, code: i32, w: u64, l: i64) -> i64 = "CallNextHookEx";
     fn send_input(n: u32, @ptr inputs: [u64], size: i32) -> u32 = "SendInput";
     fn key_state(vk: i32) -> i16 = "GetKeyState";
@@ -311,9 +315,12 @@ pub shareable extern service WinWindow {
     fn module(name: u64) -> u64 = "GetModuleHandleW";
     fn last_error() -> u32 = "GetLastError";
     fn close_handle(h: u64) -> i32 = "CloseHandle";
+    fn parameter(which: u32, n: u32, @ptr mut value: [u32], how: u32) -> i32 = "SystemParametersInfoW";
+    fn start_com(reserved: u64, how: u32) -> i32 = "CoInitializeEx";
     fn sleep(ms: u32) = "Sleep";
     fn tick_count() -> u64 = "GetTickCount64";
     fn current_process() -> u64 = "GetCurrentProcess";
+    fn working_set(process: u64, least: u64, most: u64, flags: u32) -> i32 = "SetProcessWorkingSetSizeEx";
     fn empty_working_set(h: u64) -> i32 = "K32EmptyWorkingSet";
     fn process_heap() -> u64 = "GetProcessHeap";
     fn heap_alloc(heap: u64, flags: u32, n: u64) -> u64 = "HeapAlloc";
@@ -388,6 +395,8 @@ pub enum Event {
     Close
     DpiChanged(u32)
     DisplayChanged
+    // The PC woke up.
+    Resumed
     TaskbarCreated
     ShowRequested
     MouseMove(i32, i32)
@@ -397,6 +406,9 @@ pub enum Event {
     Timer(u64)
     // Answer from a background thread: which (work.GOT_*), its tag, a block.
     Work(u32, u64, u64)
+    // A screen reader or voice control picked a child (and wants it opened).
+    Take(u64, bool)
+    Write(u64)
     Quit
 }
 
@@ -487,6 +499,9 @@ pub struct Window {
     gpu_swap: u64 = 0u64
     gpu_vs: u64 = 0u64
     gpu_ps: u64 = 0u64
+    gpu_blur: u64 = 0u64
+    // Frames shown since the picture last changed other than in its caret.
+    gpu_same: u32 = 0u32
     gpu_cb: u64 = 0u64
     gpu_sampler: u64 = 0u64
     gpu_back_srv: u64 = 0u64
@@ -515,7 +530,14 @@ pub struct Window {
     // x, y, width, height of every icon drawn this frame (they composite opaque).
     icon_rects: Vec<i32> = []
     // Render tests: no swapchain, read the finished frame back instead.
+    // The last hotkey came from Windows, not from our hook.
+    pub by_system: bool = false
     pub offscreen: bool = false
+    /// Draw with Windows' own renderer (WARP) on the processor: ready in 30 ms
+    /// and some 60 MB lighter than a graphics driver, which takes a second or
+    /// two to wake after a long break. Chosen by gpu_init from the size.
+    pub software: bool = false
+    pub force_card: bool = false
     // Render tests: pretend the monitor has this DPI; 0 = ask Windows.
     pub force_dpi: u32 = 0u32
     layered: bool = false
@@ -536,7 +558,8 @@ pub struct Window {
 // 9 single-key vk, 10 single key currently held (swallowed down seen).
 // Slot 11: also accept simulated keys (trial runs only); 12: hook installed,
 // 1 yes, 2 no.
-const STATE_BYTES: u64 = 104u64
+// 13: the object screen readers read, once one asked. 14: the hook's thread.
+const STATE_BYTES: u64 = 120u64
 
 fn wide(t: str) -> Vec<u16> { std.sys.utf8_to_utf16_nul(t) }
 
@@ -573,7 +596,20 @@ fn send_key(vk: u32, up: bool) needs { WinWindow } {
 /// poll_event delivers everything in queue order. Nothing erases or frames
 /// the window: the launcher paints every pixel itself.
 @c_fn("heimdall_window_proc")
-fn on_window_message(h: u64, m: u32, w: u64, l: i64) -> i64 needs { WinWindow } {
+fn on_window_message(h: u64, m: u32, w: u64, l: i64) -> i64 needs { WinWindow, heimdall_blood.access.Access, heimdall_blood.uia.Uia } {
+    if m == WM_GETOBJECT {
+        let state = WinWindow.get_window_long(h, GWLP_USERDATA).to_u64()
+        let what = l & 0xFFFFFFFFi64
+        // OBJID_CLIENT (Active Accessibility) or UiaRootObjectId.
+        if state != 0u64 && (what == 0xFFFFFFFCi64 || what == 0xFFFFFFE7i64) {
+            if state_get(state, 13u64) == 0u64 {
+                let _ = WinWindow.start_com(0u64, 6u32)
+                state_set(state, 13u64, heimdall_blood.access.make(h))
+            }
+            if what == 0xFFFFFFE7i64 { return heimdall_blood.uia.answer(state_get(state, 13u64), h, w, l) }
+            match heimdall_blood.access.answer(state_get(state, 13u64), w, l) { .Some(a) => return a, .None => {} }
+        }
+    }
     if m == WM_ERASEBKGND { return 1i64 }
     if m == WM_NCCALCSIZE && w != 0u64 { return 0i64 }
     if m == WM_PAINT {
@@ -598,6 +634,11 @@ fn on_window_message(h: u64, m: u32, w: u64, l: i64) -> i64 needs { WinWindow } 
         // the glue re-centres and re-sizes on Event.DpiChanged.
         let _ = WinWindow.post_message(h, RELAY_DPI, w & 0xFFFFu64, 0i64)
         return 0i64
+    }
+    // PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND
+    if m == 0x0218u32 && (w == 18u64 || w == 7u64) {
+        renew_hook(WinWindow.get_window_long(h, GWLP_USERDATA).to_u64())
+        let _ = WinWindow.post_message(h, RELAY_RESUMED, 0u64, 0i64)
     }
     if m == WM_DISPLAYCHANGE { let _ = WinWindow.post_message(h, RELAY_DISPLAY, 0u64, 0i64) }
     if m == APP_TRAY {
@@ -631,10 +672,43 @@ fn own_window() -> u64 needs { WinWindow } {
 fn on_hook_thread(window: u64) -> u32 needs { WinWindow } {
     let state = WinWindow.get_window_long(window, GWLP_USERDATA).to_u64()
     let hook = WinWindow.set_hook(WH_KEYBOARD_LL, WinWindow.keyboard_hook(), WinWindow.module(0u64), 0u32)
+    state_set(state, 14u64, WinWindow.current_thread_id().to_u64())
     state_set(state, 12u64, if hook != 0u64 { 1u64 } else { 2u64 })
+    // The hook never sees keys typed into a program running as administrator,
+    // and Windows drops it without a word if it once answers too late. Keys it
+    // does not take arrive here as an ordinary hotkey instead.
+    arm(state)
     let msg = Msg {}
-    while hook != 0u64 && WinWindow.get_message(mut msg, 0u64, 0u32, 0u32) > 0i32 {}
+    while hook != 0u64 && WinWindow.get_message(mut msg, 0u64, 0u32, 0u32) > 0i32 {
+        if msg.id == WM_HOTKEY {
+            let _ = WinWindow.post_message(window, APP_HOOK_HOTKEY, 1u64, 0i64)
+        }
+        if msg.id == WM_HOTKEY || msg.id == HOOK_AGAIN {
+            let _ = WinWindow.unhook(hook)
+            hook = WinWindow.set_hook(WH_KEYBOARD_LL, WinWindow.keyboard_hook(), WinWindow.module(0u64), 0u32)
+            arm(state)
+        }
+        if msg.id == WM_TIMER {
+            let _ = WinWindow.kill_timer(0u64, msg.w)
+            arm(state)
+        }
+    }
     0u32
+}
+
+// Thread message: install the hook afresh (after sleep, or a new key).
+const HOOK_AGAIN: u32 = 0x8010u32
+
+fn arm(state: u64) needs { WinWindow } {
+    let _ = WinWindow.unregister_hotkey(0u64, HOTKEY_ID)
+    let vk = state_get(state, 9u64).to_u32()
+    if state_get(state, 0u64) == 3u64 && vk != 0u32 { let _ = WinWindow.register_hotkey(0u64, HOTKEY_ID, MOD_NOREPEAT, vk) }
+}
+
+/// Install the keyboard hook again, if it is in use.
+fn renew_hook(state: u64) needs { WinWindow } {
+    let thread = if state == 0u64 { 0u64 } else { state_get(state, 14u64) }
+    if thread != 0u64 { let _ = WinWindow.post_thread(thread.to_u32(), HOOK_AGAIN, 0u64, 0i64) }
 }
 
 /// WH_KEYBOARD_LL proc for bare-Win / double-Ctrl. Must stay fast: Windows
@@ -725,6 +799,12 @@ fn on_keyboard_hook(code: i32, w: u64, l: i64) -> i64 needs { WinWindow } {
         // Home only the extended main-cluster key counts, so numpad Home
         // (NumLock off) still reaches apps.
         let target = state_get(state, 9u64).to_u32()
+        if vk == target && vk == VK_HOME && down && (flags & LLKHF_EXTENDED) == 0u32 {
+            // Home on the number pad belongs to the program in front: step the
+            // hotkey aside (this is its thread) until the key has gone through.
+            let _ = WinWindow.unregister_hotkey(0u64, HOTKEY_ID)
+            let _ = WinWindow.set_timer(0u64, 0u64, 200u32, 0u64)
+        }
         if vk == target && target != 0u32
             && (target != VK_HOME || (flags & LLKHF_EXTENDED) != 0u32) {
             if down {
@@ -914,6 +994,21 @@ pub fn Window.center_on_cursor_monitor(mut w: Window) needs { WinWindow } {
     let _ = WinWindow.set_window_pos(w.hwnd, 0i64, x, y, w.width, w.height, 0x14u32)
 }
 
+/// The object screen readers read, or 0 when none ever asked.
+pub fn Window.reader(w: Window) -> u64 needs { WinWindow } { if w.state == 0u64 { 0u64 } else { state_get(w.state, 13u64) } }
+
+/// Windows' accessibility settings: animations wanted, high contrast on.
+pub fn animations_on() -> bool needs { WinWindow } {
+    let on: [u32; 4] = [1u32, 0u32, 0u32, 0u32]
+    let _ = WinWindow.parameter(0x1042u32, 0u32, mut on, 0u32)
+    on[0] != 0u32
+}
+pub fn high_contrast() -> bool needs { WinWindow } {
+    // HIGHCONTRASTW: size, flags, scheme name.
+    let hc: [u32; 4] = [16u32, 0u32, 0u32, 0u32]
+    WinWindow.parameter(0x42u32, 16u32, mut hc, 0u32) != 0i32 && (hc[1] & 1u32) != 0u32
+}
+
 pub fn Window.focus(mut w: Window) needs { WinWindow } {
     if w.hwnd != 0u64 {
         let _ = WinWindow.set_foreground(w.hwnd)
@@ -946,6 +1041,15 @@ pub fn sleep_ms(ms: u32) needs { WinWindow } { WinWindow.sleep(ms) }
 pub fn trim_working_set() needs { WinWindow } {
     let _ = WinWindow.empty_working_set(WinWindow.current_process())
 }
+
+/// Ask Windows to keep what a hidden Heart needs to open in memory. Without it
+/// a long break pages the program out, and the next Home press waits for the
+/// disk. This is a floor for resident pages, not extra memory.
+pub fn stay_ready() -> bool needs { WinWindow } {
+    // QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE
+    WinWindow.working_set(WinWindow.current_process(), READY_BYTES, READY_BYTES * 16u64, 9u32) != 0i32
+}
+const READY_BYTES: u64 = 25165824u64
 
 pub fn tick_ms() -> u64 needs { WinWindow } { WinWindow.tick_count() }
 
@@ -998,7 +1102,7 @@ pub fn Window.set_hotkey_mode(mut w: Window, mode: HotkeyMode, mods: u32, vk: u3
 fn Window.install_hook(mut w: Window) -> bool needs { WinWindow } {
     if w.state == 0u64 { return false }
     // One thread for the life of the process; a new binding only changes slots.
-    if state_get(w.state, 12u64) == 1u64 { return true }
+    if state_get(w.state, 12u64) == 1u64 { renew_hook(w.state); return true }
     let id: u32 = 0u32
     let thread = WinWindow.create_thread(0u64, 0u64, WinWindow.hook_thread().raw(), w.hwnd, 0u32, mut id)
     if thread == 0u64 { return false }
@@ -1128,9 +1232,12 @@ pub fn Window.poll_event(mut w: Window) -> Event needs { WinWindow } {
         if WinWindow.peek_message(mut msg, 0u64, 0u32, 0u32, 1u32) == 0i32 { return .None }
         let m = msg.id
         if m == WM_QUIT { return .Quit }
-        if m == WM_HOTKEY || m == APP_HOOK_HOTKEY { return .Hotkey }
+        if m == WM_HOTKEY || m == APP_HOOK_HOTKEY { w.by_system = msg.w == 1u64; return .Hotkey }
+        if m == RELAY_RESUMED { return .Resumed }
         if m == APP_SHOW { return .ShowRequested }
         if m == APP_QUIT { return .Quit }
+        if m == heimdall_blood.access.TAKE { return .Take(msg.w, msg.l != 0i64) }
+        if m == heimdall_blood.access.WRITE { return .Write(msg.w) }
         if m == RELAY_PAINT { return .Paint }
         if m == RELAY_FOCUS_LOST { return .FocusLost }
         if m == RELAY_FOCUS_GAINED { return .FocusGained }
@@ -1733,7 +1840,7 @@ fn lerp_px(a: u32, b: u32, t_milli: i32) -> u32 {
 /// Capture the screen rect behind the (hidden) window and build the
 /// blurred+tinted panel image. Call after center_on_cursor_monitor,
 /// before show. Falls back to the solid spec colour if capture fails.
-pub fn Window.capture_glass(mut w: Window, light: bool) needs { WinWindow } {
+pub fn Window.capture_glass(mut w: Window, light: bool, solid: bool) needs { WinWindow } {
     w.capture_id += 1u64
     w.glass_h = 0i32
     w.base_solid = false
@@ -1743,6 +1850,13 @@ pub fn Window.capture_glass(mut w: Window, light: bool) needs { WinWindow } {
     let n = (width * height).to_u64()
     if w.raw.len() != n {
         w.raw = Vec.filled(n, if light { 0xF6F4F4u32 } else { 0x221F1Du32 })
+    }
+    // Transparency switched off in Windows, or high contrast: a plain panel.
+    if solid {
+        w.raw = Vec.filled(n, if light { 0xF6F4F4u32 } else { 0x221F1Du32 })
+        w.panel_img = []
+        w.glass_frame = []
+        return
     }
     let screen = WinWindow.get_dc(0u64)
     if screen != 0u64 {
@@ -2406,15 +2520,21 @@ fn Window.gpu_make_texture(mut w: Window, width: i32, height: i32, mips: bool) -
 }
 
 
+// Up to 150% scaling the processor draws a frame well inside a screen refresh;
+// larger panels are left to the graphics card.
+const SOFTWARE_PIXELS: i32 = 1200000i32
+
 fn Window.gpu_init(mut w: Window) -> bool needs { WinWindow, heimdall_blood.win_apps.WinApps } {
     if w.gpu_state == 2i32 { return true }
     if w.gpu_state == 3i32 { w.gpu_fail = 1i32; return false }
     w.gpu_state = 3i32
+    w.software = !w.force_card && w.width * w.height <= SOFTWARE_PIXELS
     let levels: [u32; 3] = [45056u32, 41216u32, 40960u32]
     let device: [u64; 1] = [0u64]
     let ctx: [u64; 1] = [0u64]
     let level: [u32; 1] = [0u32]
-    let hr = WinWindow.d3d11_create(0u64, 1u32, 0u64, 32u32, levels, 3u32, 7u32, mut device, mut level, mut ctx)
+    let hr = 0i32 - 1i32
+    if !w.software { hr = WinWindow.d3d11_create(0u64, 1u32, 0u64, 32u32, levels, 3u32, 7u32, mut device, mut level, mut ctx) }
     if hr < 0i32 {
         hr = WinWindow.d3d11_create(0u64, 5u32, 0u64, 32u32, levels, 3u32, 7u32, mut device, mut level, mut ctx)
     }
@@ -2471,6 +2591,10 @@ fn Window.gpu_init(mut w: Window) -> bool needs { WinWindow, heimdall_blood.win_
     if !ok_vs || !ok_ps { w.gpu_fail = 13i32; return false }
     w.gpu_vs = vs[0]
     w.gpu_ps = ps[0]
+    let bbytes: Vec<u8> = heimdall_blood.b64.decode(heimdall_blood.shader.BLUR) ?? []
+    let blur: [u64; 1] = [0u64]
+    if bbytes.len() == 0u64 || heimdall_blood.win_apps.WinApps.com_shader(gpu_slot(w.gpu_device, 15u64), w.gpu_device, bbytes.view_of(), bbytes.len(), 0u64, mut blur) < 0i32 { w.gpu_fail = 13i32; return false }
+    w.gpu_blur = blur[0]
     // Constant buffer: 160 bytes dynamic.
     let cbd: [u32; 6] = [160u32, 2u32, 4u32, 65536u32, 0u32, 0u32]
     let cb: [u64; 1] = [0u64]
@@ -2483,6 +2607,7 @@ fn Window.gpu_init(mut w: Window) -> bool needs { WinWindow, heimdall_blood.win_
     w.gpu_sampler = sampler[0]
     w.gpu_w = w.width
     w.gpu_h = w.height
+    w.gpu_same = 0u32
     w.gpu_state = 2i32
     true
 }
@@ -2499,7 +2624,7 @@ pub fn Window.gpu_teardown(mut w: Window) needs { WinWindow, heimdall_blood.win_
         let _ = heimdall_blood.win_apps.WinApps.com0(gpu_slot(w.gpu_dcomp, 3u64), w.gpu_dcomp)
     }
     for object in [w.gpu_rtv, w.gpu_content_srv, w.gpu_content_tex, w.gpu_back_srv, w.gpu_off_tex, w.gpu_staging,
-        w.gpu_cb, w.gpu_sampler, w.gpu_vs, w.gpu_ps, w.gpu_visual, w.gpu_target, w.gpu_dcomp, w.gpu_swap] {
+        w.gpu_cb, w.gpu_sampler, w.gpu_vs, w.gpu_ps, w.gpu_blur, w.gpu_visual, w.gpu_target, w.gpu_dcomp, w.gpu_swap] {
         gpu_release(object)
     }
     if w.gpu_ctx != 0u64 {
@@ -2518,6 +2643,7 @@ pub fn Window.gpu_teardown(mut w: Window) needs { WinWindow, heimdall_blood.win_
     w.gpu_sampler = 0u64
     w.gpu_vs = 0u64
     w.gpu_ps = 0u64
+    w.gpu_blur = 0u64
     w.gpu_visual = 0u64
     w.gpu_target = 0u64
     w.gpu_dcomp = 0u64
@@ -2564,9 +2690,62 @@ pub fn Window.prewarm_gpu(mut w: Window) -> bool needs { WinWindow, heimdall_blo
     ok && w.gpu_swap != 0u64
 }
 
+// Once per capture: upload it, make its mips and frost them into the small
+// picture the glass samples. The big texture is freed again at once.
+fn Window.gpu_frost(mut w: Window) -> bool needs { WinWindow, heimdall_blood.win_apps.WinApps } {
+    heimdall_blood.win_apps.WinApps.com_topo(gpu_slot(w.gpu_ctx, 24u64), w.gpu_ctx, 4u32)
+    heimdall_blood.win_apps.WinApps.com_setshader(gpu_slot(w.gpu_ctx, 11u64), w.gpu_ctx, w.gpu_vs, 0u64, 0u32)
+    let cbs: [u64; 1] = [w.gpu_cb]
+    heimdall_blood.win_apps.WinApps.com_setcb(gpu_slot(w.gpu_ctx, 16u64), w.gpu_ctx, 0u32, 1u32, cbs)
+    let samplers: [u64; 1] = [w.gpu_sampler]
+    heimdall_blood.win_apps.WinApps.com_setsrv(gpu_slot(w.gpu_ctx, 10u64), w.gpu_ctx, 0u32, 1u32, samplers)
+    if w.gpu_back_srv != 0u64 && w.gpu_back_capture == w.capture_id { return true }
+    gpu_release(w.gpu_back_srv)
+    w.gpu_back_srv = 0u64
+    let full = w.gpu_make_texture(w.width, w.height, true)
+    if full.1 == 0u64 { w.gpu_fail = 110i32; return false }
+    heimdall_blood.win_apps.WinApps.com_update(gpu_slot(w.gpu_ctx, 48u64), w.gpu_ctx, full.0, 0u32, 0u64, w.raw.view_of(), (w.width * 4i32).to_u32(), 0u32)
+    heimdall_blood.win_apps.WinApps.com_one(gpu_slot(w.gpu_ctx, 54u64), w.gpu_ctx, full.1)
+    gpu_release(full.0)
+    let fw = (w.width + 7i32) / 8i32
+    let fh = (w.height + 7i32) / 8i32
+    // R16G16B16A16_FLOAT keeps the blur free of banding; sampled and drawn to.
+    let desc: [u32; 11] = [fw.to_u32(), fh.to_u32(), 1u32, 1u32, 10u32, 1u32, 0u32, 0u32, 40u32, 0u32, 0u32]
+    let tex: [u64; 1] = [0u64]
+    let srv: [u64; 1] = [0u64]
+    let rtv: [u64; 1] = [0u64]
+    let made = heimdall_blood.win_apps.WinApps.com_tex(gpu_slot(w.gpu_device, 5u64), w.gpu_device, desc, 0u64, mut tex) >= 0i32
+        && heimdall_blood.win_apps.WinApps.com_srv(gpu_slot(w.gpu_device, 7u64), w.gpu_device, tex[0], 0u64, mut srv) >= 0i32
+        && heimdall_blood.win_apps.WinApps.com_srv(gpu_slot(w.gpu_device, 9u64), w.gpu_device, tex[0], 0u64, mut rtv) >= 0i32
+    if made {
+        let none: [u64; 2] = [0u64, 0u64]
+        heimdall_blood.win_apps.WinApps.com_setsrv(gpu_slot(w.gpu_ctx, 8u64), w.gpu_ctx, 0u32, 2u32, none)
+        heimdall_blood.win_apps.WinApps.com_om(gpu_slot(w.gpu_ctx, 33u64), w.gpu_ctx, 1u32, rtv, 0u64)
+        let vp: [f32; 6] = [0.0f32, 0.0f32, fw.to_f32(), fh.to_f32(), 0.0f32, 1.0f32]
+        heimdall_blood.win_apps.WinApps.com_viewport(gpu_slot(w.gpu_ctx, 44u64), w.gpu_ctx, 1u32, vp)
+        heimdall_blood.win_apps.WinApps.com_setshader(gpu_slot(w.gpu_ctx, 9u64), w.gpu_ctx, w.gpu_blur, 0u64, 0u32)
+        let from: [u64; 1] = [full.1]
+        heimdall_blood.win_apps.WinApps.com_setsrv(gpu_slot(w.gpu_ctx, 8u64), w.gpu_ctx, 0u32, 1u32, from)
+        heimdall_blood.win_apps.WinApps.com_draw(gpu_slot(w.gpu_ctx, 13u64), w.gpu_ctx, 3u32, 0u32)
+        heimdall_blood.win_apps.WinApps.com_om(gpu_slot(w.gpu_ctx, 33u64), w.gpu_ctx, 0u32, none, 0u64)
+        heimdall_blood.win_apps.WinApps.com_setsrv(gpu_slot(w.gpu_ctx, 8u64), w.gpu_ctx, 0u32, 1u32, none)
+        w.gpu_back_srv = srv[0]
+        w.gpu_back_capture = w.capture_id
+    } else {
+        gpu_release(srv[0])
+        w.gpu_fail = 112i32
+    }
+    gpu_release(rtv[0])
+    gpu_release(tex[0])
+    gpu_release(full.1)
+    made
+}
+
 fn Window.gpu_present(mut w: Window, upload: bool) -> bool needs { WinWindow, heimdall_blood.win_apps.WinApps } {
     if w.hwnd == 0u64 || w.back_bits == 0u64 || w.width <= 0i32 || w.height <= 0i32 { w.gpu_fail = 101i32; return false }
     if w.raw.len() != (w.width * w.height).to_u64() { w.gpu_fail = 102i32; return false }
+    // Moved to a screen with another scale: the other renderer may suit it.
+    if w.gpu_state == 2i32 && w.software == (w.force_card || w.width * w.height > SOFTWARE_PIXELS) { w.gpu_teardown() }
     if !w.base_solid || !w.gpu_init() { w.gpu_fail = 103i32; return false }
     let t0 = WinWindow.tick_count()
     if w.gpu_w != w.width || w.gpu_h != w.height {
@@ -2611,17 +2790,6 @@ fn Window.gpu_present(mut w: Window, upload: bool) -> bool needs { WinWindow, he
         gpu_release(tex[0])
         if hr < 0i32 { w.gpu_fail = 109i32; return false }
         w.gpu_rtv = rtv[0]
-    }
-    // Backdrop texture: upload once per capture, generate mips (original).
-    if w.gpu_back_srv == 0u64 || w.gpu_back_capture != w.capture_id {
-        gpu_release(w.gpu_back_srv)
-        let made = w.gpu_make_texture(w.width, w.height, true)
-        if made.1 == 0u64 { w.gpu_fail = 110i32; return false }
-        heimdall_blood.win_apps.WinApps.com_update(gpu_slot(w.gpu_ctx, 48u64), w.gpu_ctx, made.0, 0u32, 0u64, w.raw.view_of(), (w.width * 4i32).to_u32(), 0u32)
-        heimdall_blood.win_apps.WinApps.com_one(gpu_slot(w.gpu_ctx, 54u64), w.gpu_ctx, made.1)
-        gpu_release(made.0)
-        w.gpu_back_srv = made.1
-        w.gpu_back_capture = w.capture_id
     }
     if w.gpu_content_tex == 0u64 {
         let made = w.gpu_make_texture(w.width, w.height, false)
@@ -2686,21 +2854,23 @@ fn Window.gpu_present(mut w: Window, upload: bool) -> bool needs { WinWindow, he
     if heimdall_blood.win_apps.WinApps.com_map(gpu_slot(w.gpu_ctx, 14u64), w.gpu_ctx, w.gpu_cb, 0u32, 4u32, 0u32, mut mapped) < 0i32 { w.gpu_fail = 113i32; return false }
     let _ = WinWindow.mem_writef(mapped[0], params, 160u64)
     heimdall_blood.win_apps.WinApps.com_unmap(gpu_slot(w.gpu_ctx, 15u64), w.gpu_ctx, w.gpu_cb, 0u32)
+    if !w.gpu_frost() { return false }
     let views: [u64; 1] = [w.gpu_rtv]
     heimdall_blood.win_apps.WinApps.com_om(gpu_slot(w.gpu_ctx, 33u64), w.gpu_ctx, 1u32, views, 0u64)
+    // Only the caret faded: once both buffers hold this picture, its own few
+    // pixels are all there is to draw.
+    w.gpu_same = if upload { 0u32 } else { w.gpu_same + 1u32 }
+    let caret_only = w.gpu_same > 2u32 && w.gpu_swap != 0u64
     let clear: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
-    heimdall_blood.win_apps.WinApps.com_clear(gpu_slot(w.gpu_ctx, 50u64), w.gpu_ctx, w.gpu_rtv, clear)
-    let vp: [f32; 6] = [0.0f32, 0.0f32, w.width.to_f32(), w.height.to_f32(), 0.0f32, 1.0f32]
+    if !caret_only { heimdall_blood.win_apps.WinApps.com_clear(gpu_slot(w.gpu_ctx, 50u64), w.gpu_ctx, w.gpu_rtv, clear) }
+    // Nothing is drawn below the panel's shadow.
+    let used = std.num.min(w.height, w.glass_margin + panel_h + (56.0f32 * scale).to_i32())
+    let vp: [f32; 6] = if caret_only { [w.caret_x.to_f32() - 1.0f32, w.caret_y.to_f32() - 1.0f32, w.caret_w.to_f32() + 2.0f32, w.caret_h.to_f32() + 2.0f32, 0.0f32, 1.0f32] }
+        else { [0.0f32, 0.0f32, w.width.to_f32(), used.to_f32(), 0.0f32, 1.0f32] }
     heimdall_blood.win_apps.WinApps.com_viewport(gpu_slot(w.gpu_ctx, 44u64), w.gpu_ctx, 1u32, vp)
-    heimdall_blood.win_apps.WinApps.com_topo(gpu_slot(w.gpu_ctx, 24u64), w.gpu_ctx, 4u32)
-    heimdall_blood.win_apps.WinApps.com_setshader(gpu_slot(w.gpu_ctx, 11u64), w.gpu_ctx, w.gpu_vs, 0u64, 0u32)
     heimdall_blood.win_apps.WinApps.com_setshader(gpu_slot(w.gpu_ctx, 9u64), w.gpu_ctx, w.gpu_ps, 0u64, 0u32)
-    let cbs: [u64; 1] = [w.gpu_cb]
-    heimdall_blood.win_apps.WinApps.com_setcb(gpu_slot(w.gpu_ctx, 16u64), w.gpu_ctx, 0u32, 1u32, cbs)
     let srvs: [u64; 2] = [w.gpu_back_srv, w.gpu_content_srv]
     heimdall_blood.win_apps.WinApps.com_setsrv(gpu_slot(w.gpu_ctx, 8u64), w.gpu_ctx, 0u32, 2u32, srvs)
-    let samplers: [u64; 1] = [w.gpu_sampler]
-    heimdall_blood.win_apps.WinApps.com_setsrv(gpu_slot(w.gpu_ctx, 10u64), w.gpu_ctx, 0u32, 1u32, samplers)
     heimdall_blood.win_apps.WinApps.com_draw(gpu_slot(w.gpu_ctx, 13u64), w.gpu_ctx, 3u32, 0u32)
     let none: [u64; 1] = [0u64]
     heimdall_blood.win_apps.WinApps.com_om(gpu_slot(w.gpu_ctx, 33u64), w.gpu_ctx, 0u32, none, 0u64)

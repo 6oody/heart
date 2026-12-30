@@ -1,0 +1,531 @@
+namespace heimdall_blood.access
+
+// Heart for screen readers. Heart draws its own window, so nothing in it is a
+// control Windows knows. This hands Narrator, NVDA, JAWS and Voice Access a
+// Microsoft Active Accessibility object (IAccessible; Windows maps it to UI
+// Automation too): the search field, a spoken status and every result, each
+// with its name, state and place.
+//
+// Windows calls the object on the window's own thread, between messages, so
+// the picture of the panel it answers from (a "scene") needs no lock. Until
+// something asks for the object nothing here runs and nothing is kept.
+
+pub shareable extern service Access {
+    fn heap() -> u64 = "GetProcessHeap";
+    fn alloc(heap: u64, flags: u32, n: u64) -> u64 = "HeapAlloc";
+    fn free(heap: u64, flags: u32, at: u64) -> i32 = "HeapFree";
+    fn get64(@ptr mut to: [u64], from: u64, n: u64) -> u64 = "memcpy";
+    fn put64(to: u64, @ptr from: [u64], n: u64) -> u64 = "memcpy";
+    fn get16(@ptr mut to: [u16], from: u64, n: u64) -> u64 = "memcpy";
+    fn move_bytes(to: u64, from: u64, n: u64) -> u64 = "memcpy";
+    fn length(text: u64) -> i32 = "lstrlenW";
+    fn put32(to: u64, @ptr from: [u32], n: u64) -> u64 = "memcpy";
+    fn put16(to: u64, @ptr from: [u16], n: u64) -> u64 = "memcpy";
+    fn post(h: u64, m: u32, w: u64, l: i64) -> i32 = "PostMessageW";
+    // oleacc.dll and oleaut32.dll are loaded on first use only.
+    fn answer(@ptr id: [u64], w: u64, object: u64) -> i64 = "LresultFromObject";
+    fn from_window(h: u64, what: u32, @ptr id: [u64], out: u64) -> i32 = "AccessibleObjectFromWindow";
+    fn bstr(text: u64, n: u32) -> u64 = "SysAllocStringLen";
+    fn notify(event: u32, h: u64, object: i32, child: i32) = "NotifyWinEvent";
+
+    @c_symbol("heart_acc_query") fn p_query() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("heart_acc_ref") fn p_ref() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("heart_acc_none") fn p_none() -> std.ffi.CFn<fn(u64) -> i32>;
+    @c_symbol("heart_acc_parent") fn p_parent() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("heart_acc_count") fn p_count() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("heart_acc_child") fn p_child() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("heart_acc_name") fn p_name() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("heart_acc_value") fn p_value() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("heart_acc_no_text") fn p_no_text() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("heart_acc_role") fn p_role() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("heart_acc_state") fn p_state() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("heart_acc_focus") fn p_focus() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("heart_acc_selection") fn p_selection() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("heart_acc_action") fn p_action() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("heart_acc_select") fn p_select() -> std.ffi.CFn<fn(u64, u32, u64) -> i32>;
+    @c_symbol("heart_acc_place") fn p_place() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64) -> i32>;
+    @c_symbol("heart_acc_step") fn p_step() -> std.ffi.CFn<fn(u64, i32, u64, u64) -> i32>;
+    @c_symbol("heart_acc_hit") fn p_hit() -> std.ffi.CFn<fn(u64, i32, i32, u64) -> i32>;
+    @c_symbol("heart_acc_do") fn p_do() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+}
+
+/// Posted to the window: wParam = child to take, lParam 1 = and open it.
+pub const TAKE: u32 = 0x8410u32
+/// Posted with a heap block (length, then UTF-16) that replaces the text.
+pub const WRITE: u32 = 0x8411u32
+
+pub const ROLE_FIELD: u32 = 42u32
+pub const ROLE_STATUS: u32 = 41u32
+pub const ROLE_ROW: u32 = 34u32
+pub const FOCUSABLE: u32 = 0x100000u32
+pub const SELECTABLE: u32 = 0x200000u32
+pub const SELECTED: u32 = 0x2u32
+pub const FOCUSED: u32 = 0x4u32
+pub const OFFSCREEN: u32 = 0x10000u32
+// Children are numbered from 1: the field, the status, then the results.
+pub const FIELD: u32 = 1u32
+pub const STATUS: u32 = 2u32
+pub const FIRST_ROW: u32 = 3u32
+
+pub const FOCUS_EVENT: u32 = 0x8005u32
+pub const SELECT_EVENT: u32 = 0x8006u32
+pub const VALUE_EVENT: u32 = 0x800Eu32
+pub const SPEAK_EVENT: u32 = 0x8019u32
+
+const OK: i32 = 0i32
+const NOTHING: i32 = 1i32
+const E_INVALIDARG: i32 = -2147024809i32
+const E_NOINTERFACE: i32 = -2147467262i32
+const E_NOTIMPL: i32 = -2147467263i32
+const CLIENT: i32 = -4i32
+
+fn iid_accessible() -> [u64; 2] { [0x11CF3C3D618736E0u64, 0x719B3800AA000C81u64] }
+
+/// One thing in the panel, in window pixels.
+pub struct Item {
+    pub name: str = ""
+    pub value: str = ""
+    pub role: u32 = 0u32
+    pub state: u32 = 0u32
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+    pub w: i32 = 0i32
+    pub h: i32 = 0i32
+}
+
+// Object (u64 words): 0 vtable, 1 window, 2 scene or 0, 3 asked for, 4 the
+// UI Automation elements (heimdall_blood.uia) or 0, then the
+// vtable itself from word 8.
+// Scene: 0 count, 1 focused child, 2 selected child, 3 window name, 4 its
+// length, then 8 words per child: role, state, x, y, w, h (screen), name
+// address | length << 48, value the same way. The texts follow.
+const HEAD: u64 = 5u64
+const EACH: u64 = 8u64
+
+pub fn word(at: u64, i: u64) -> u64 needs { Access } {
+    let v: [u64; 1] = [0u64]
+    let _ = Access.get64(mut v, at + i * 8u64, 8u64)
+    v[0]
+}
+
+pub fn put(at: u64, i: u64, v: u64) needs { Access } {
+    let one: [u64; 1] = [v]
+    let _ = Access.put64(at + i * 8u64, one, 8u64)
+}
+
+pub fn make(window: u64) -> u64 needs { Access } {
+    let at = Access.alloc(Access.heap(), 8u32, 36u64 * 8u64)
+    if at == 0u64 { return 0u64 }
+    put(at, 0u64, at + 64u64)
+    put(at, 1u64, window)
+    let none = Access.p_none().raw()
+    let no_text = Access.p_no_text().raw()
+    let table: [u64; 28] = [
+        Access.p_query().raw(), Access.p_ref().raw(), Access.p_ref().raw(),
+        none, none, none, none,
+        Access.p_parent().raw(), Access.p_count().raw(), Access.p_child().raw(),
+        Access.p_name().raw(), Access.p_value().raw(), no_text, Access.p_role().raw(), Access.p_state().raw(),
+        no_text, none, no_text, Access.p_focus().raw(), Access.p_selection().raw(), Access.p_action().raw(),
+        Access.p_select().raw(), Access.p_place().raw(), Access.p_step().raw(), Access.p_hit().raw(), Access.p_do().raw(),
+        none, none,
+    ]
+    let _ = Access.put64(at + 64u64, table, 224u64)
+    at
+}
+
+/// The window's answer to WM_GETOBJECT.
+pub fn answer(object: u64, w: u64, l: i64) -> Option<i64> needs { Access } {
+    if object == 0u64 || (l & 0xFFFFFFFFi64) != 0xFFFFFFFCi64 { return .None }
+    put(object, 3u64, 1u64)
+    .Some(Access.answer(iid_accessible(), w, object))
+}
+
+/// Something reads this window; only then is a scene worth keeping.
+pub fn asked(object: u64) -> bool needs { Access } { object != 0u64 && word(object, 3u64) != 0u64 }
+
+pub fn tell(window: u64, event: u32, child: u32) needs { Access } { Access.notify(event, window, CLIENT, child.to_i32()) }
+
+fn add_text(mut texts: Vec<u16>, start: u64, t: str) -> u64 {
+    let units = std.sys.utf8_to_utf16_nul(t)
+    let n = std.num.min(units.len() - 1u64, 4000u64)
+    let at = start + texts.len() * 2u64
+    for i in 0u64..n { texts.push(units[i]) }
+    at | (n << 48u64)
+}
+
+/// Replace the scene. `left`/`top` place the window on the screen.
+pub fn publish(object: u64, title: str, items: Vec<Item>, focus: u32, selected: u32, left: i32, top: i32) needs { Access } {
+    if object == 0u64 { return }
+    let texts: Vec<u16> = []
+    let words: Vec<u64> = [items.len(), focus.to_u64(), selected.to_u64(), 0u64, 0u64]
+    let start = (HEAD + items.len() * EACH) * 8u64
+    words[3u64] = add_text(mut texts, start, title)
+    for it in items {
+        words.push(it.role.to_u64())
+        words.push(it.state.to_u64())
+        words.push((it.x + left).to_u32().to_u64())
+        words.push((it.y + top).to_u32().to_u64())
+        words.push(it.w.to_u32().to_u64())
+        words.push(it.h.to_u32().to_u64())
+        words.push(add_text(mut texts, start, it.name))
+        words.push(add_text(mut texts, start, it.value))
+    }
+    let scene = Access.alloc(Access.heap(), 0u32, start + texts.len() * 2u64 + 8u64)
+    if scene == 0u64 { return }
+    let _ = Access.put64(scene, words.view_of(), words.len() * 8u64)
+    if texts.len() > 0u64 { let _ = Access.put16(scene + start, texts.view_of(), texts.len() * 2u64) }
+    let old = word(object, 2u64)
+    put(object, 2u64, scene)
+    if old != 0u64 { let _ = Access.free(Access.heap(), 0u32, old) }
+}
+
+/// The panel closed: forget what it showed.
+pub fn clear(object: u64) needs { Access } {
+    if object == 0u64 { return }
+    let old = word(object, 2u64)
+    put(object, 2u64, 0u64)
+    if old != 0u64 { let _ = Access.free(Access.heap(), 0u32, old) }
+}
+
+/// What to say after the text changed without typing: the letters that went
+/// away, or the one (or the words) the caret moved over. Screen readers speak
+/// typed letters themselves.
+pub fn echo(old: str, was: u64, now: str, caret: u64) -> str {
+    if now.len() < old.len() {
+        // The common start and end stay; what lies between was erased.
+        let a: u64 = 0u64
+        while a < now.len() && now.byte(a) == old.byte(a) { a += 1u64 }
+        a = std.num.min(a, caret)
+        let b = old.len() - (now.len() - std.num.min(a, now.len()))
+        let from = old.floor_char_boundary(a)
+        let to = std.num.max(old.floor_char_boundary(b), from)
+        return old[from..to].clone()
+    }
+    if now != old || caret == was { return "" }
+    let next = caret
+    if caret < was {
+        next = caret + 1u64
+        while next < was && !now.is_char_boundary(next) { next += 1u64 }
+        if was - caret > 4u64 { next = was }
+    } else if caret - was > 4u64 {
+        return now[was..caret].clone()
+    } else if caret < now.len() {
+        next = caret + 1u64
+        while next < now.len() && !now.is_char_boundary(next) { next += 1u64 }
+    }
+    let said = now[caret..std.num.min(next, now.len())].clone()
+    if said == " " { "space" } else if said.len() == 0u64 { "end" } else { said }
+}
+
+// ---- What Windows calls ----------------------------------------------------
+
+// VARIANT arguments wider than a register arrive by address.
+fn child_of(scene: u64, variant: u64) -> Option<u32> needs { Access } {
+    if variant == 0u64 || (word(variant, 0u64) & 0xFFFFu64) != 3u64 { return .None }
+    let id = (word(variant, 1u64) & 0xFFFFFFFFu64).to_u32()
+    if id > 0u32 && (scene == 0u64 || id.to_u64() > word(scene, 0u64)) { return .None }
+    .Some(id)
+}
+
+pub fn field_at(scene: u64, id: u32, i: u64) -> u64 needs { Access } { word(scene, HEAD + (id.to_u64() - 1u64) * EACH + i) }
+
+pub fn give_number(out: u64, v: u32) needs { Access } {
+    let three: [u64; 3] = [3u64, v.to_u64(), 0u64]
+    let _ = Access.put64(out, three, 24u64)
+}
+
+pub fn give_nothing(out: u64) needs { Access } {
+    let three: [u64; 3] = [0u64, 0u64, 0u64]
+    let _ = Access.put64(out, three, 24u64)
+}
+
+/// A copy of one of the scene's texts, for Windows to free.
+pub fn copy_text(scene: u64, packed: u64) -> u64 needs { Access } { Access.bstr(scene + (packed & 0xFFFFFFFFFFFFu64), (packed >> 48u64).to_u32()) }
+
+/// Text handed in by Windows, kept until the window takes it (see take_text).
+pub fn keep_text(text: u64) -> u64 needs { Access } {
+    if text == 0u64 { return 0u64 }
+    let n = std.num.min(Access.length(text), 4000i32)
+    let at = Access.alloc(Access.heap(), 8u32, n.to_u64() * 2u64 + 16u64)
+    if at == 0u64 { return 0u64 }
+    put(at, 0u64, n.to_u64())
+    let _ = Access.move_bytes(at + 8u64, text, n.to_u64() * 2u64)
+    at
+}
+
+pub fn take_text(at: u64) -> str needs { Access } {
+    if at == 0u64 { return "" }
+    let n = word(at, 0u64)
+    let units: Vec<u16> = Vec.filled(n, 0u16)
+    if n > 0u64 { let _ = Access.get16(mut units.view_of_mut(), at + 8u64, n * 2u64) }
+    let _ = Access.free(Access.heap(), 0u32, at)
+    std.sys.utf16_slice_to_utf8(units.view_of()) catch { std.sys.Utf16Invalid { .. } => "" }
+}
+
+fn give_text(scene: u64, packed: u64, out: u64) -> i32 needs { Access } {
+    let n = packed >> 48u64
+    if n == 0u64 { put(out, 0u64, 0u64); return NOTHING }
+    put(out, 0u64, Access.bstr(scene + (packed & 0xFFFFFFFFFFFFu64), n.to_u32()))
+    OK
+}
+
+@c_fn("heart_acc_query")
+fn on_query(me: u64, id: u64, out: u64) -> i32 needs { Access } {
+    if out == 0u64 { return E_INVALIDARG }
+    let a = word(id, 0u64)
+    let b = word(id, 1u64)
+    // IUnknown, IDispatch, IAccessible.
+    let ours = (b == 0x46000000000000C0u64 && (a == 0u64 || a == 0x20400u64))
+        || (a == 0x11CF3C3D618736E0u64 && b == 0x719B3800AA000C81u64)
+    put(out, 0u64, if ours { me } else { 0u64 })
+    if ours { OK } else { E_NOINTERFACE }
+}
+
+// The object lives as long as the window, so counting is not needed.
+@c_fn("heart_acc_ref")
+fn on_ref(me: u64) -> u32 { 1u32 }
+
+@c_fn("heart_acc_none")
+fn on_none(me: u64) -> i32 { E_NOTIMPL }
+
+@c_fn("heart_acc_parent")
+fn on_parent(me: u64, out: u64) -> i32 needs { Access } {
+    put(out, 0u64, 0u64)
+    Access.from_window(word(me, 1u64), 0u32, iid_accessible(), out)
+}
+
+@c_fn("heart_acc_count")
+fn on_count(me: u64, out: u64) -> i32 needs { Access } {
+    let scene = word(me, 2u64)
+    let n: [u32; 1] = [if scene == 0u64 { 0u32 } else { word(scene, 0u64).to_u32() }]
+    let _ = Access.put32(out, n, 4u64)
+    OK
+}
+
+// Every part is a "simple element": it has a number, not an object.
+@c_fn("heart_acc_child")
+fn on_child(me: u64, child: u64, out: u64) -> i32 needs { Access } {
+    put(out, 0u64, 0u64)
+    if child_of(word(me, 2u64), child).is_some() { NOTHING } else { E_INVALIDARG }
+}
+
+@c_fn("heart_acc_name")
+fn on_name(me: u64, child: u64, out: u64) -> i32 needs { Access } {
+    let scene = word(me, 2u64)
+    put(out, 0u64, 0u64)
+    let id = child_of(scene, child) ?? return E_INVALIDARG
+    if scene == 0u64 { return NOTHING }
+    give_text(scene, if id == 0u32 { word(scene, 3u64) } else { field_at(scene, id, 6u64) }, out)
+}
+
+@c_fn("heart_acc_value")
+fn on_value(me: u64, child: u64, out: u64) -> i32 needs { Access } {
+    let scene = word(me, 2u64)
+    put(out, 0u64, 0u64)
+    let id = child_of(scene, child) ?? return E_INVALIDARG
+    if scene == 0u64 || id == 0u32 { return NOTHING }
+    give_text(scene, field_at(scene, id, 7u64), out)
+}
+
+@c_fn("heart_acc_no_text")
+fn on_no_text(me: u64, child: u64, out: u64) -> i32 needs { Access } {
+    put(out, 0u64, 0u64)
+    NOTHING
+}
+
+@c_fn("heart_acc_role")
+fn on_role(me: u64, child: u64, out: u64) -> i32 needs { Access } {
+    let scene = word(me, 2u64)
+    give_nothing(out)
+    let id = child_of(scene, child) ?? return E_INVALIDARG
+    // ROLE_SYSTEM_LIST holds the results; the field and status are in it too.
+    give_number(out, if id == 0u32 { 33u32 } else { field_at(scene, id, 0u64).to_u32() })
+    OK
+}
+
+@c_fn("heart_acc_state")
+fn on_state(me: u64, child: u64, out: u64) -> i32 needs { Access } {
+    let scene = word(me, 2u64)
+    give_nothing(out)
+    let id = child_of(scene, child) ?? return E_INVALIDARG
+    if id == 0u32 { give_number(out, FOCUSABLE); return OK }
+    let state = field_at(scene, id, 1u64).to_u32()
+    give_number(out, if word(scene, 1u64) == id.to_u64() { state | FOCUSED } else { state })
+    OK
+}
+
+@c_fn("heart_acc_focus")
+fn on_focus(me: u64, out: u64) -> i32 needs { Access } {
+    let scene = word(me, 2u64)
+    give_nothing(out)
+    if scene == 0u64 || word(scene, 1u64) == 0u64 { return NOTHING }
+    give_number(out, word(scene, 1u64).to_u32())
+    OK
+}
+
+@c_fn("heart_acc_selection")
+fn on_selection(me: u64, out: u64) -> i32 needs { Access } {
+    let scene = word(me, 2u64)
+    give_nothing(out)
+    if scene == 0u64 || word(scene, 2u64) == 0u64 { return NOTHING }
+    give_number(out, word(scene, 2u64).to_u32())
+    OK
+}
+
+const PRESS: [u16; 5] = [80u16, 114u16, 101u16, 115u16, 115u16]
+
+@c_fn("heart_acc_action")
+fn on_action(me: u64, child: u64, out: u64) -> i32 needs { Access } {
+    put(out, 0u64, 0u64)
+    let id = child_of(word(me, 2u64), child) ?? return E_INVALIDARG
+    if id < FIRST_ROW { return NOTHING }
+    let at = Access.alloc(Access.heap(), 8u32, 16u64)
+    if at == 0u64 { return NOTHING }
+    let _ = Access.put16(at, PRESS, 10u64)
+    put(out, 0u64, Access.bstr(at, 5u32))
+    let _ = Access.free(Access.heap(), 0u32, at)
+    OK
+}
+
+@c_fn("heart_acc_select")
+fn on_select(me: u64, flags: u32, child: u64) -> i32 needs { Access } {
+    let id = child_of(word(me, 2u64), child) ?? return E_INVALIDARG
+    // SELFLAG_TAKEFOCUS | SELFLAG_TAKESELECTION | SELFLAG_ADDSELECTION
+    if id < FIRST_ROW || (flags & 11u32) == 0u32 { return NOTHING }
+    let _ = Access.post(word(me, 1u64), TAKE, id.to_u64(), 0i64)
+    OK
+}
+
+@c_fn("heart_acc_do")
+fn on_do(me: u64, child: u64) -> i32 needs { Access } {
+    let id = child_of(word(me, 2u64), child) ?? return E_INVALIDARG
+    if id < FIRST_ROW { return NOTHING }
+    let _ = Access.post(word(me, 1u64), TAKE, id.to_u64(), 1i64)
+    OK
+}
+
+// The panel: its field (child 1) starts at the top left and the last row or
+// the field ends it, so the union of the children is close enough.
+pub fn whole(scene: u64) -> [u32; 4] needs { Access } {
+    if scene == 0u64 || word(scene, 0u64) == 0u64 { return [0u32, 0u32, 0u32, 0u32] }
+    let x = field_at(scene, FIELD, 2u64).to_u32()
+    let y = field_at(scene, FIELD, 3u64).to_u32()
+    let w = field_at(scene, FIELD, 4u64).to_u32()
+    let h = field_at(scene, FIELD, 5u64).to_u32()
+    let i: u64 = FIRST_ROW.to_u64()
+    while i <= word(scene, 0u64) {
+        if (field_at(scene, i.to_u32(), 1u64).to_u32() & OFFSCREEN) == 0u32 {
+            let end = field_at(scene, i.to_u32(), 3u64).to_u32().wrapping_add(field_at(scene, i.to_u32(), 5u64).to_u32())
+            let tall = end.wrapping_sub(y)
+            if tall > h && tall < 0x7FFFFFFFu32 { h = tall }
+        }
+        i += 1u64
+    }
+    [x, y, w, h]
+}
+
+@c_fn("heart_acc_place")
+fn on_place(me: u64, x: u64, y: u64, w: u64, h: u64, child: u64) -> i32 needs { Access } {
+    let scene = word(me, 2u64)
+    let id = child_of(scene, child) ?? return E_INVALIDARG
+    let r = if id == 0u32 { whole(scene) } else {
+        [field_at(scene, id, 2u64).to_u32(), field_at(scene, id, 3u64).to_u32(), field_at(scene, id, 4u64).to_u32(), field_at(scene, id, 5u64).to_u32()]
+    }
+    let to: [u64; 4] = [x, y, w, h]
+    for i in 0u64..4u64 {
+        let one: [u32; 1] = [r[i]]
+        let _ = Access.put32(to[i], one, 4u64)
+    }
+    OK
+}
+
+@c_fn("heart_acc_step")
+fn on_step(me: u64, way: i32, child: u64, out: u64) -> i32 needs { Access } {
+    let scene = word(me, 2u64)
+    give_nothing(out)
+    let id = child_of(scene, child) ?? return E_INVALIDARG
+    if scene == 0u64 { return NOTHING }
+    let count = word(scene, 0u64).to_u32()
+    // NAVDIR: 1 up, 2 down, 5 next, 6 previous, 7 first child, 8 last child.
+    let to = if way == 7i32 && id == 0u32 { 1u32 } else if way == 8i32 && id == 0u32 { count }
+        else if id == 0u32 { 0u32 }
+        else if way == 5i32 || way == 2i32 { if id < count { id + 1u32 } else { 0u32 } }
+        else if way == 6i32 || way == 1i32 { id - 1u32 } else { 0u32 }
+    if to == 0u32 { return NOTHING }
+    give_number(out, to)
+    OK
+}
+
+@c_fn("heart_acc_hit")
+fn on_hit(me: u64, x: i32, y: i32, out: u64) -> i32 needs { Access } {
+    let scene = word(me, 2u64)
+    give_nothing(out)
+    if scene == 0u64 { return NOTHING }
+    give_number(out, hit(scene, x, y))
+    OK
+}
+
+/// The child under a point on the screen, or 0.
+pub fn hit(scene: u64, x: i32, y: i32) -> u32 needs { Access } {
+    if scene == 0u64 { return 0u32 }
+    let i = word(scene, 0u64)
+    while i > 0u64 {
+        let id = i.to_u32()
+        let dx = x - field_at(scene, id, 2u64).to_u32().to_i32()
+        let dy = y - field_at(scene, id, 3u64).to_u32().to_i32()
+        if (field_at(scene, id, 1u64).to_u32() & OFFSCREEN) == 0u32 && dx >= 0i32 && dy >= 0i32
+            && dx < field_at(scene, id, 4u64).to_i32() && dy < field_at(scene, id, 5u64).to_i32() { return id }
+        i -= 1u64
+    }
+    0u32
+}
+
+test "erased and passed letters are spoken" {
+    assert echo("chrome", 6u64, "chrom", 5u64) == "e"
+    assert echo("chrome", 6u64, "", 0u64) == "chrome"
+    assert echo("steam", 3u64, "stam", 2u64) == "e"
+    assert echo("steam", 5u64, "steam", 4u64) == "m"
+    assert echo("steam", 4u64, "steam", 5u64) == "end"
+    assert echo("a b", 2u64, "a b", 1u64) == "space"
+    assert echo("st", 2u64, "ste", 3u64) == ""
+    assert echo("محمد", 8u64, "محم", 6u64) == "د"
+    assert echo("محمد", 8u64, "محمد", 6u64) == "د"
+    assert echo("google chrome", 0u64, "google chrome", 7u64) == "google "
+    assert echo("aaa", 3u64, "aa", 2u64) == "a"
+}
+
+test "a reader sees the panel through the object" {
+    provide { std.Unsafe } { provide { Access } {
+        let object = make(0u64)
+        assert object != 0u64 && !asked(object)
+        let out = Access.alloc(Access.heap(), 8u32, 64u64)
+        let child = Access.alloc(Access.heap(), 8u32, 24u64)
+        put(child, 0u64, 3u64)
+        put(child, 1u64, 0u64)
+        // Before anything is shown.
+        assert on_count(object, out) == OK && (word(out, 0u64) & 0xFFFFFFFFu64) == 0u64
+        assert on_name(object, child, out) == NOTHING
+        assert on_focus(object, out) == NOTHING
+        put(child, 1u64, 1u64)
+        assert on_name(object, child, out) == E_INVALIDARG
+        publish(object, "Heart", [
+            Item { name: "Search", value: "chr", role: ROLE_FIELD, state: FOCUSABLE, x: 10i32, y: 10i32, w: 600i32, h: 64i32 },
+            Item { name: "", role: ROLE_STATUS },
+            Item { name: "Google Chrome", role: ROLE_ROW, state: SELECTABLE | SELECTED, x: 10i32, y: 80i32, w: 600i32, h: 60i32 },
+        ], FIRST_ROW, FIRST_ROW, -1000i32, 5i32)
+        assert on_count(object, out) == OK && (word(out, 0u64) & 0xFFFFFFFFu64) == 3u64
+        assert on_name(object, child, out) == OK && word(out, 0u64) != 0u64
+        put(child, 1u64, 3u64)
+        assert on_role(object, child, out) == OK && word(out, 1u64) == 34u64
+        assert on_state(object, child, out) == OK && word(out, 1u64) == (SELECTABLE | SELECTED | FOCUSED).to_u64()
+        assert on_step(object, 6i32, child, out) == OK && word(out, 1u64) == 2u64
+        assert on_step(object, 5i32, child, out) == NOTHING
+        // A screen left of the main one has negative coordinates.
+        assert on_hit(object, -900i32, 100i32, out) == OK && word(out, 1u64) == 3u64
+        assert on_hit(object, 100i32, 100i32, out) == OK && word(out, 1u64) == 0u64
+        put(child, 1u64, 4u64)
+        assert on_role(object, child, out) == E_INVALIDARG
+        clear(object)
+        assert on_count(object, out) == OK && (word(out, 0u64) & 0xFFFFFFFFu64) == 0u64
+    } }
+}

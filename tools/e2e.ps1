@@ -32,6 +32,14 @@ Check 'forgets a deleted file' (Wait-For 30 { (Find "heart-e2e-renamed-$PID") -e
 # Home, through Windows and the real hook
 $t=(& "$PSScriptRoot\home.ps1" $exe $Out) -join "`n"; $t; "::notice::$($t -replace '\r?\n',' / ')"
 Check 'Home opens and closes, 4 of 4' ($t -match 'Home opens/closes' -and $t -notmatch 'FAIL' -and $t -match 'alive=True')
+# The installed Heart itself. It ignores simulated keys in its hook, so this
+# press reaches it the way keys typed over administrator programs do.
+$w=Get-Process heart | Where-Object Path -eq $exe | Select-Object -First 1
+. "$PSScriptRoot\away.ps1"; $hw=[K]::FindWindow('HeartWindow','Heart')
+[K]::keybd_event(0x24,0x47,1,[UIntPtr]::Zero); [K]::keybd_event(0x24,0x47,3,[UIntPtr]::Zero)
+Check 'Home opens the installed Heart' (Wait-For 3 { [K]::IsWindowVisible($hw) }); Start-Sleep 1
+[K]::keybd_event(0x24,0x47,1,[UIntPtr]::Zero); [K]::keybd_event(0x24,0x47,3,[UIntPtr]::Zero)
+Check 'and closes it' (Wait-For 3 { -not [K]::IsWindowVisible($hw) })
 # Update of an installed copy by running setup again
 $c=Run $Setup '--install --quiet'; Check "setup over an installed copy, exit $c" ($c -eq 0)
 Check 'exactly one Heart runs' (Wait-For 15 { @(Get-Process heart -ErrorAction SilentlyContinue).Count -eq 1 })

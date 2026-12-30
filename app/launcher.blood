@@ -34,6 +34,7 @@ const PICTURE: i32 = 200i32
 // The graphics device stays ready this long after a hide (the next open is
 // instant), then goes: about 54 MB down to 26 MB, for ~190 ms once.
 const GPU_TIMER: u64 = 2u64
+const SPEAK_TIMER: u64 = 7u64
 const GPU_KEEP_MS: u32 = 300000u32
 // Everything-style: no extension filtering, hundreds of results kept
 // and scrollable (wheel / PgUp / PgDn / arrows), Flow-style.
@@ -177,6 +178,26 @@ struct State {
     facts: Vec<(str, str)> = []
     head: str = ""
     picture: Picture = Picture {}
+    // Windows' accessibility settings, read on every open.
+    calm: bool = false
+    contrast: bool = false
+    heard: Heard = Heard {}
+}
+
+// What a screen reader was told last (see read_out).
+struct Heard {
+    open: bool = false
+    // A screen reader has been given this panel.
+    known: bool = false
+    // The results will be read out when the timer ends.
+    due: bool = false
+    text: str = ""
+    caret: u64 = 0u64
+    focus: u32 = 0u32
+    name: str = ""
+    list: str = ""
+    status: str = ""
+    say: str = ""
 }
 
 // ---- small pure helpers ---------------------------------------------------
@@ -1847,9 +1868,9 @@ priv fn render(mut w: heimdall_blood.win_window.Window, mut l: State)
     let ink = if l.light { rgb(10u32, 14u32, 40u32) } else { rgb(255u32, 255u32, 255u32) }
     let white = rgb(255u32, 255u32, 255u32)
     let text = text_colour(w, l.light)
-    let sub = blend_over(ink, panel, if l.light { 500i32 } else { 560i32 })
-    let faint = blend_over(ink, panel, if l.light { 420i32 } else { 400i32 })
-    let line = blend_over(ink, panel, if l.light { 160i32 } else { 140i32 })
+    let sub = blend_over(ink, panel, if l.contrast { 1000i32 } else if l.light { 500i32 } else { 560i32 })
+    let faint = blend_over(ink, panel, if l.contrast { 1000i32 } else if l.light { 420i32 } else { 400i32 })
+    let line = blend_over(ink, panel, if l.contrast { 1000i32 } else if l.light { 160i32 } else { 140i32 })
     let left = m + scaled(dpi, INSET)
     let right = m + panel_w - scaled(dpi, INSET)
     let list_top = m + scaled(dpi, HEADER_H)
@@ -1886,7 +1907,7 @@ priv fn render(mut w: heimdall_blood.win_window.Window, mut l: State)
             // The pill glides; the row's colours switch at once.
             let is_selected = idx == l.selected
             let row_text = if is_selected { white } else { text }
-            let row_sub = if is_selected { blend_over(white, l.accent, 780i32) } else { sub }
+            let row_sub = if is_selected { blend_over(white, l.accent, if l.contrast { 1000i32 } else { 780i32 }) } else { sub }
             let mid = y + scaled(dpi, ROW_H / 2i32)
             let size = scaled(dpi, 32i32)
             let icon = row_icon(mut l, row, size)
@@ -2023,7 +2044,7 @@ priv fn advance_anim(mut l: State) -> bool
     let steps: u64 = 24u64
     let h = dt / steps.to_f64()
     let sel_target = if l.selected < l.tops.len() { l.tops[l.selected].to_f64() } else { 0.0 }
-    if sel_target - l.sel_x > 200.0 || l.sel_x - sel_target > 200.0 {
+    if l.calm || sel_target - l.sel_x > 200.0 || l.sel_x - sel_target > 200.0 {
         l.sel_x = sel_target
         l.sel_v = 0.0
     }
@@ -2040,7 +2061,7 @@ priv fn advance_anim(mut l: State) -> bool
     }
     // Scroll: exponential ease, about 90 ms to settle.
     let scr_target = l.scroll_y.to_f64()
-    let ease = dt * 22.0
+    let ease = if l.calm { 1.0 } else { dt * 22.0 }
     l.scr_x += (scr_target - l.scr_x) * (if ease > 1.0 { 1.0 } else { ease })
     let scr_done = scr_target - l.scr_x < 0.4 && l.scr_x - scr_target < 0.4
     if scr_done { l.scr_x = scr_target }
@@ -2103,18 +2124,19 @@ priv fn show_window(mut w: heimdall_blood.win_window.Window, mut l: State)
     l.field.go(0u64, false)
     l.field.go(l.query.len(), true)
     refresh_now(mut l, true)
-    background_chores(mut l)
     let t_refresh = heimdall_blood.win_window.tick_ms()
     use_theme(mut l)
-    w.capture_glass(l.light)
+    l.calm = !heimdall_blood.win_window.animations_on()
+    l.contrast = heimdall_blood.win_window.high_contrast()
+    w.capture_glass(l.light, l.contrast || !heimdall_blood.win_sys.transparency_enabled())
     let t_capture = heimdall_blood.win_window.tick_ms()
     l.visible = true
     l.caret_t0 = heimdall_blood.win_window.tick_ms()
     w.kill_timer(GPU_TIMER)
     l.focused = false
-    l.op_x = 0.72
+    l.op_x = if l.calm { 1.0 } else { 0.72 }
     l.op_v = 0.0
-    l.zoom_x = 0.992
+    l.zoom_x = if l.calm { 1.0 } else { 0.992 }
     l.zoom_v = 0.0
     l.expanded = false
     l.show_path = false
@@ -2128,7 +2150,8 @@ priv fn show_window(mut w: heimdall_blood.win_window.Window, mut l: State)
     w.show()
     l.shown_at = heimdall_blood.win_window.tick_ms()
     l.last_toggle = l.shown_at
-    log_line("show by=${l.by} visible=${w.is_visible()} foreground=${w.is_foreground()} gpu=${w.gpu_state}/${w.gpu_fail} swap=${w.gpu_swap != 0u64} layered=${w.layered} frame=${w.gpu_frame_ms} size=${w.width}x${w.height} ms=${l.shown_at - t0} refresh=${t_refresh - t0} capture=${t_capture - t_refresh} render=${l.shown_at - t_capture}")
+    background_chores(mut l)
+    log_line("show by=${l.by} visible=${w.is_visible()} foreground=${w.is_foreground()} gpu=${w.gpu_state}/${w.gpu_fail} software=${w.software} swap=${w.gpu_swap != 0u64} layered=${w.layered} frame=${w.gpu_frame_ms} size=${w.width}x${w.height} ms=${l.shown_at - t0} refresh=${t_refresh - t0} capture=${t_capture - t_refresh} render=${l.shown_at - t_capture}")
 }
 
 priv fn hide_window(mut w: heimdall_blood.win_window.Window, mut l: State)
@@ -2152,6 +2175,138 @@ priv fn hide_window(mut w: heimdall_blood.win_window.Window, mut l: State)
     w.set_timer(GPU_TIMER, l.gpu_keep_ms)
     let _ = std.mem.trim_heap()
     log_line("hide")
+}
+
+// ---- screen readers ----
+
+priv fn spoken_row(row: Row) -> str {
+    let about = subtitle_of(row, false)
+    let kind = if about.len() > 0u64 { about } else { kind_display(row) }
+    if row.kind == .Option {
+        let value = if row.value.len() > 0u64 { ", ${row.value}" } else { "" }
+        return if row.subtitle.len() > 0u64 { "${row.title}$value, ${row.subtitle}" } else { "${row.title}$value" }
+    }
+    if row.recent { "${row.title}, $kind, recent" } else { "${row.title}, $kind" }
+}
+
+// Said a moment after typing stops: the best match and how many there are.
+priv fn spoken_results(l: State) -> str {
+    if !list_open(l) { return if l.query.trim().len() > 0u64 { "No results" } else { "" } }
+    let n = l.rows.len()
+    "${spoken_row(l.rows[l.selected])}. $n ${if n == 1u64 { "result" } else { "results" }}"
+}
+
+priv fn scene_of(l: State, dpi: u32) -> Vec<heimdall_blood.access.Item> {
+    let m = scaled(dpi, MARGIN)
+    let wide = scaled(dpi, WIDTH)
+    let top = m + scaled(dpi, HEADER_H)
+    let bottom = m + scaled(dpi, panel_height_dip(l))
+    let items = [
+        heimdall_blood.access.Item {
+            name: if l.target.is_some() { "Actions" } else if l.page { "Heart Settings" } else { "Search" },
+            value: l.field.text.clone(),
+            role: heimdall_blood.access.ROLE_FIELD,
+            state: heimdall_blood.access.FOCUSABLE,
+            x: m, y: m, w: wide, h: scaled(dpi, HEADER_H),
+        },
+        heimdall_blood.access.Item {
+            name: l.heard.say.clone(),
+            role: heimdall_blood.access.ROLE_STATUS,
+            x: m, y: m, w: 1i32, h: 1i32,
+        },
+    ]
+    if !list_open(l) { return items }
+    for i in 0u64..l.rows.len() {
+        let y = top + scaled(dpi, l.tops[i] - l.scroll_y)
+        let h = scaled(dpi, ROW_H)
+        let state = heimdall_blood.access.FOCUSABLE | heimdall_blood.access.SELECTABLE
+        if i == l.selected { state = state | heimdall_blood.access.SELECTED }
+        if y + h <= top || y >= bottom { state = state | heimdall_blood.access.OFFSCREEN }
+        items.push(heimdall_blood.access.Item { name: spoken_row(l.rows[i]), role: heimdall_blood.access.ROLE_ROW, state, x: m, y, w: wide, h })
+    }
+    items
+}
+
+// The keys always go to the search field, but once a result is chosen with
+// the arrows that is what the person is on.
+priv fn reader_focus(l: State) -> u32 {
+    if list_open(l) && (l.chose || (l.expanded && l.query.trim().len() == 0u64)) {
+        heimdall_blood.access.FIRST_ROW + l.selected.to_u32()
+    } else { heimdall_blood.access.FIELD }
+}
+
+priv fn put_scene(w: heimdall_blood.win_window.Window, l: State) needs { heimdall_blood.win_window.WinWindow, heimdall_blood.access.Access, heimdall_blood.uia.Uia } {
+    let on = if list_open(l) { heimdall_blood.access.FIRST_ROW + l.selected.to_u32() } else { 0u32 }
+    heimdall_blood.access.publish(w.reader(), "Heart", scene_of(l, w.dpi), reader_focus(l), on, w.win_x, w.win_y)
+}
+
+priv fn speak(w: heimdall_blood.win_window.Window, mut l: State, text: str) needs { heimdall_blood.win_window.WinWindow, heimdall_blood.access.Access, heimdall_blood.uia.Uia } {
+    if text.len() == 0u64 { return }
+    l.heard.say = text.clone()
+    put_scene(w, l)
+    heimdall_blood.access.tell(w.hwnd, heimdall_blood.access.SPEAK_EVENT, heimdall_blood.access.STATUS)
+    heimdall_blood.uia.say(w.reader(), text)
+}
+
+priv fn read_results(w: heimdall_blood.win_window.Window, mut l: State) needs { heimdall_blood.win_window.WinWindow, heimdall_blood.access.Access, heimdall_blood.uia.Uia } {
+    l.heard.due = false
+    // A person already moving through the list hears each result instead.
+    if l.chose { return }
+    let said = spoken_results(l)
+    if said == l.heard.list { return }
+    l.heard.list = said.clone()
+    speak(w, mut l, said)
+}
+
+// Called after anything changed; costs nothing until a screen reader asked.
+priv fn read_out(mut w: heimdall_blood.win_window.Window, mut l: State) needs { heimdall_blood.win_window.WinWindow, heimdall_blood.access.Access, heimdall_blood.uia.Uia } {
+    let object = w.reader()
+    let first = l.visible && !l.heard.open
+    if !l.visible {
+        if l.heard.open && object != 0u64 { heimdall_blood.access.clear(object) }
+        l.heard = Heard {}
+        w.kill_timer(SPEAK_TIMER)
+        return
+    }
+    l.heard.open = true
+    if !heimdall_blood.access.asked(object) {
+        // Tell listeners there is something to ask for.
+        if first { heimdall_blood.access.tell(w.hwnd, heimdall_blood.access.FOCUS_EVENT, heimdall_blood.access.FIELD) }
+        return
+    }
+    let opened = !l.heard.known
+    l.heard.known = true
+    let focus = reader_focus(l)
+    let name = if focus >= heimdall_blood.access.FIRST_ROW { spoken_row(l.rows[l.selected]) } else { "" }
+    let typed = l.field.text != l.heard.text
+    let said = if opened { "" } else { heimdall_blood.access.echo(l.heard.text, l.heard.caret, l.field.text, l.field.caret) }
+    let moved = focus != l.heard.focus || name != l.heard.name
+    let same_place = focus == l.heard.focus
+    l.heard.text = l.field.text.clone()
+    l.heard.caret = l.field.caret
+    l.heard.focus = focus
+    l.heard.name = name
+    put_scene(w, l)
+    if typed || opened { heimdall_blood.access.tell(w.hwnd, heimdall_blood.access.VALUE_EVENT, heimdall_blood.access.FIELD) }
+    if opened || (moved && !same_place) {
+        heimdall_blood.access.tell(w.hwnd, heimdall_blood.access.FOCUS_EVENT, focus)
+        heimdall_blood.uia.focus_moved(object, focus)
+        if focus >= heimdall_blood.access.FIRST_ROW { heimdall_blood.access.tell(w.hwnd, heimdall_blood.access.SELECT_EVENT, focus) }
+    } else if moved && focus >= heimdall_blood.access.FIRST_ROW {
+        // The same row says something else now, like a changed setting.
+        speak(w, mut l, l.heard.name.clone())
+    }
+    speak(w, mut l, said)
+    if l.status != l.heard.status {
+        l.heard.status = l.status.clone()
+        speak(w, mut l, l.status.clone())
+    }
+    // Only typing restarts the wait; icons and late answers do not.
+    if focus == heimdall_blood.access.FIELD && (typed || (!l.heard.due && spoken_results(l) != l.heard.list)) {
+        if typed { l.heard.list = "" }
+        l.heard.due = true
+        w.set_timer(SPEAK_TIMER, 450u32)
+    }
 }
 
 // Row index under a client-area y, or .None outside the list.
@@ -2546,7 +2701,7 @@ priv fn glass_test(force_dark: bool, dpi: u32) -> u8
     l.accent = heimdall_blood.win_window.rgb(0u32, 122u32, 255u32)
     // Exercise the real capture path, then render over synthetic art.
     let gt0 = heimdall_blood.win_window.tick_ms()
-    w.capture_glass(l.light)
+    w.capture_glass(l.light, false)
     let gt1 = heimdall_blood.win_window.tick_ms()
     w.fill_synthetic_backdrop(l.light)
     let gt2 = heimdall_blood.win_window.tick_ms()
@@ -2630,7 +2785,7 @@ priv fn glass_test_solid(r: i32, g: i32, b: i32, name: str, light: bool) -> u8
 
 // Memory/time cost of each show/hide step on a hidden window; sample the
 // process from outside during the pauses (tools/measure.ps1).
-priv fn mem_test() -> u8
+priv fn mem_test(software: bool) -> u8
     needs {
         heimdall_blood.work.Threads,
         std.sys.Stdio,
@@ -2641,6 +2796,8 @@ priv fn mem_test() -> u8
     }
 {
     let w = heimdall_blood.win_window.create(WIDTH + MARGIN * 2i32, WINDOW_H)
+    w.force_card = !software
+    if software { print_line("floor ${heimdall_blood.win_window.stay_ready()}\n") }
     let l = synthetic_state()
     l.light = true
     l.accent = heimdall_blood.win_window.rgb(0u32, 122u32, 255u32)
@@ -2651,11 +2808,17 @@ priv fn mem_test() -> u8
     for step in ["cold", "warm", "after-surfaces", "after-teardown"] {
         let t0 = heimdall_blood.win_window.tick_ms()
         w.center_on_cursor_monitor()
-        w.capture_glass(l.light)
+        w.capture_glass(l.light, false)
         let t1 = heimdall_blood.win_window.tick_ms()
+        let a = std.perf.now_ns()
         let ok = w.prewarm_gpu()
+        let b = std.perf.now_ns()
         let t2 = heimdall_blood.win_window.tick_ms()
         render(mut w, mut l)
+        let c = std.perf.now_ns()
+        for i in 0u64..60u64 { w.present_anim(900i32 + i.to_i32(), 990i32, 100i32, 100i32) }
+        let d = std.perf.now_ns()
+        print_line("init=${(b - a) / 100000u64} render=${(c - b) / 100000u64} 60 frames=${(d - c) / 100000u64} (0.1 ms)\n")
         let t3 = heimdall_blood.win_window.tick_ms()
         print_line("$step shown capture=${t1 - t0} gpu=${t2 - t1} render=${t3 - t2} ok=$ok\n")
         heimdall_blood.win_window.sleep_ms(1500u32)
@@ -2730,6 +2893,8 @@ priv fn try_run(query: str) -> u8
 
 pub fn run() -> u8
     needs {
+        heimdall_blood.access.Access,
+        heimdall_blood.uia.Uia,
         heimdall_blood.work.Threads,
         std.sys.Stdio,
         std.sys.Env,
@@ -2753,7 +2918,7 @@ pub fn run() -> u8
         if arg == "selftest" || arg == "--selftest" { return selftest() }
         if arg == "--background" { background = true }
         if arg == "toggle-test" { return toggle_test() }
-        if arg == "mem-test" { return mem_test() }
+        if arg == "mem-test" { return mem_test(args.contains("software")) }
         if arg == "glass-test" { return glass_test(false, 0u32) }
         if arg == "glass-test-120" { return glass_test(false, 120u32) }
         if arg == "glass-test-144" { return glass_test(false, 144u32) }
@@ -2861,6 +3026,7 @@ pub fn run() -> u8
         w.set_timer(GPU_TIMER, l.gpu_keep_ms)
         let _ = std.mem.trim_heap()
     }
+    log_line("stay ready ${heimdall_blood.win_window.stay_ready()} software=${w.software}")
 
     let quit = false
     let restart = false
@@ -2890,7 +3056,7 @@ pub fn run() -> u8
                 } else if l.visible {
                     hide_window(mut w, mut l)
                 } else {
-                    l.by = "hotkey"
+                    l.by = if w.by_system { "hotkey from windows" } else { "hotkey" }
                     show_window(mut w, mut l)
                 }
             },
@@ -2927,6 +3093,12 @@ pub fn run() -> u8
             .FocusGained => { l.focused = true },
             .Close => hide_window(mut w, mut l),
             .DisplayChanged => hide_window(mut w, mut l),
+            .Resumed => {
+                log_line("woke up")
+                if l.visible { hide_window(mut w, mut l) }
+                // A graphics device from before the sleep may be gone.
+                if !w.software { w.gpu_teardown() }
+            },
             .DpiChanged(_) => {
                 if l.visible { hide_window(mut w, mut l) }
             },
@@ -2937,11 +3109,29 @@ pub fn run() -> u8
                 outcome = on_work(mut w, mut l, what, tag, block)
                 dirty = true
             },
+            .Take(child, open) => {
+                let i = child - heimdall_blood.access.FIRST_ROW.to_u64()
+                if l.visible && list_open(l) && child >= heimdall_blood.access.FIRST_ROW.to_u64() && i < l.rows.len() {
+                    l.selected = i
+                    move_selection(mut l, 0i64)
+                    if open { outcome = activate(mut l, .Open) }
+                    dirty = true
+                }
+            },
+            .Write(block) => {
+                let text = heimdall_blood.access.take_text(block)
+                if l.visible { set_query(mut l, clip(text, QUERY_MAX)); outcome = .Refresh }
+            },
             .Paint => {}, // layered surface already presented
             .Timer(id) => {
+                if id == SPEAK_TIMER {
+                    w.kill_timer(SPEAK_TIMER)
+                    if l.visible { read_results(w, mut l) }
+                }
                 if id == GPU_TIMER {
                     w.kill_timer(GPU_TIMER)
-                    if !l.visible { w.gpu_teardown(); let _ = std.mem.trim_heap() }
+                    // The software renderer is light enough to stay ready.
+                    if !l.visible && !w.software { w.gpu_teardown(); let _ = std.mem.trim_heap() }
                 }
             },
             .Key(key) => {
@@ -3028,6 +3218,7 @@ pub fn run() -> u8
             let _ = advance_anim(mut l)
             render(mut w, mut l)
         }
+        if dirty || l.visible != l.heard.open || (l.visible && !l.heard.known && heimdall_blood.access.asked(w.reader())) { read_out(mut w, mut l) }
     }
 
     let _ = w.set_tray(false)
@@ -3047,6 +3238,26 @@ priv fn just_shown(l: State) -> bool needs { heimdall_blood.win_window.WinWindow
 priv fn running_name(exe: str) -> str { if exe.ends_with(".old.exe") { exe[0u64..exe.len() - 8u64].clone() } else { exe.clone() } }
 
 // ---- tests (pure merge/edit logic; no FFI) ---------------------------------------
+
+test "a screen reader hears results, choices and settings" {
+    let l = synthetic_state()
+    l.query = "chr"
+    l.field.set("chr")
+    refresh_synthetic(mut l)
+    assert reader_focus(l) == heimdall_blood.access.FIELD
+    assert spoken_results(l).starts_with("Google Chrome, Application. ")
+    let scene = scene_of(l, 96u32)
+    assert scene.len() == l.rows.len() + 2u64
+    assert scene[0u64].value == "chr" && scene[2u64].name == "Google Chrome, Application"
+    assert scene[2u64].state & heimdall_blood.access.SELECTED != 0u32
+    move_selection(mut l, 1i64)
+    assert reader_focus(l) == heimdall_blood.access.FIRST_ROW + 1u32
+    l.query = "zzzzqqqq"
+    l.rows = []
+    l.chose = false
+    assert spoken_results(l) == "No results"
+    assert spoken_row(Row { title: "Appearance", kind: .Option, value: "Dark", subtitle: "Light or dark" }) == "Appearance, Dark, Light or dark"
+}
 
 test "launcher ranking: calc, apps, files, settings" {
     let l = synthetic_state()
