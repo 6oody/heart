@@ -50,7 +50,7 @@ const FSCTL_READ_USN_JOURNAL: u32 = 0x000900bbu32
 const USN_REASON_DATA_OVERWRITE: u32 = 0x1u32
 const USN_REASON_FILE_CREATE: u32 = 0x100u32
 const USN_REASON_FILE_DELETE: u32 = 0x200u32
-const USN_REASON_HARD_LINK_CHANGE: u32 = 0x400u32
+const USN_REASON_HARD_LINK_CHANGE: u32 = 0x10000u32
 const USN_REASON_RENAME_OLD_NAME: u32 = 0x1000u32
 const USN_REASON_RENAME_NEW_NAME: u32 = 0x2000u32
 const USN_REASON_CLOSE: u32 = 0x80000000u32
@@ -848,7 +848,6 @@ fn Disk.follow(mut d: Disk) -> bool needs { WinIndex, std.Unsafe } {
                         let had = if dir { 1u64 } else { d.image.names_of(r.rec).len() }
                         if !dir && (had > 1u64 || r.reason & USN_REASON_HARD_LINK_CHANGE != 0u32) {
                             let all = file_names(d.handle, r.rec)
-                            service_log("links: reason=${r.reason} had=$had now=${match all { .Some(x) => x.len().to_i64(), .None => -1i64 }} error=${WinIndex.last_error()}")
                             match all {
                                 .Some(names) => if names.len() == 0u64 { d.image.remove(r.rec) } else { d.image.set_names(r.rec, names, dir, hidden) },
                                 .None => if !d.image.names_of(r.rec).contains((r.parent, r.name.clone())) { d.image.add_name(r.rec, r.parent, r.name, dir, hidden) },
@@ -1276,6 +1275,16 @@ pub fn service_installed() -> bool needs { WinIndex } {
 }
 
 pub fn delete_file(path: str) -> bool needs { WinIndex } { WinIndex.delete_file(wide(path).view_of()) != 0i32 }
+
+/// Delete a file that Explorer or a virus scanner may be reading right now.
+pub fn delete_soon(path: str) -> bool needs { WinIndex } {
+    for _ in 0u64..50u64 {
+        // 2, 3: no such file or folder.
+        if delete_file(path) || WinIndex.last_error() == 2u32 || WinIndex.last_error() == 3u32 { return true }
+        WinIndex.sleep(100u32)
+    }
+    false
+}
 
 fn two(n: u32) -> str { if n < 10u32 { "0$n" } else { "$n" } }
 

@@ -129,7 +129,7 @@ pub fn uninstall(exe: str) -> u32
         let _ = heimdall_blood.win_apps.elevated_and_wait(exe, "--uninstall-service", 120000u32)
     }
     let _ = heimdall_blood.win_sys.set_autostart(false, exe)
-    let _ = heimdall_blood.win_index.delete_file(shortcut_path())
+    let _ = heimdall_blood.win_index.delete_soon(shortcut_path())
     let _ = Setup.delete_key(heimdall_blood.win_sys.HKCU, wide(UNINSTALL_KEY).view_of())
     for name in ["heart.log", "heart.toml", "heart.exe.old.exe", "heart.exe.new.exe"] {
         let _ = heimdall_blood.win_index.delete_file("$dir\\$name")

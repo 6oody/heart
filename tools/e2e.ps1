@@ -41,7 +41,6 @@ Check 'follows a rename of one link' (Wait-For 30 { (Find "linkone-$PID") -eq 1 
 Remove-Item "$l\a\linkone-$PID.txt"
 Check 'forgets one link and keeps the other' (Wait-For 30 { (Find "linkone-$PID") -eq 0 -and (Find "linkthree-$PID") -eq 1 })
 Remove-Item $l -Recurse; Check 'forgets the last one' (Wait-For 30 { (Find "linkthree-$PID") -eq 0 })
-"::notice::links: $(((Get-Content "$env:ProgramFiles\Heart\indexer.log") -match 'links:' | Select-Object -Last 14) -join ' / ')"
 $both=@(fsutil hardlink list C:\Windows\System32\notepad.exe).Count; "::notice::names of notepad.exe on disk $both, found $(Find 'notepad.exe')"
 # Home, through Windows and the real hook
 $t=(& "$PSScriptRoot\home.ps1" $exe $Out) -join "`n"; $t; "::notice::$($t -replace '\r?\n',' / ')"
