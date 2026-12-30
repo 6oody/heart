@@ -10,7 +10,7 @@ namespace heimdall_blood.store
 // Image, little-endian, sections in this order, u32-aligned after the names:
 //   header (HEADER bytes): magic u32, version u32, names u32, entries u32,
 //     max_rec u32, name_bytes u32, serial u64, journal u64, next_usn u64,
-//     drive letter u32
+//     drive letter u32, links u32
 //   names    [name_bytes] utf-8, as written on disk
 //   mask     [names]      letters present in the name (see mask_bit)
 //   off      [names + 1]  start of each name
@@ -18,10 +18,12 @@ namespace heimdall_blood.store
 //   parent   [entries]    parent entry index | DIR_BIT | HIDDEN_BIT
 //   rec      [entries]    file record number
 //   by_rec   [max_rec + 1] entry index of a record, or NONE
+//   link_rec [links]      records of files with several names, ascending: one
+//   link     [links]      item for each name beyond the one in by_rec
 
 pub const HEADER: u64 = 64u64
 pub const MAGIC: u32 = 0x49545248u32
-pub const VERSION: u32 = 1u32
+pub const VERSION: u32 = 2u32
 pub const NONE: u32 = 0xffffffffu32
 pub const ROOT_REC: u32 = 5u32
 const DIR_BIT: u32 = 0x80000000u32
@@ -93,6 +95,8 @@ pub struct Sections {
     pub parent: Vec<u32> = []
     pub rec: Vec<u32> = []
     pub by_rec: Vec<u32> = []
+    pub link_rec: Vec<u32> = []
+    pub link: Vec<u32> = []
 }
 
 pub fn Builder.new(expect: u64) -> Builder {
@@ -166,13 +170,16 @@ pub fn Builder.finish(move b: Builder) -> Sections {
     let k: u64 = 0u64
     while k < b.counts.len() { b.counts[k] = first[k]; k += 1u64 }
     let by_rec: Vec<u32> = Vec.filled(b.max_rec.to_u64() + 1u64, NONE)
+    // Hard links: record in the high half, entry in the low one.
+    let links: Vec<u64> = []
     let i: u64 = 0u64
     while i < n {
         let id = b.nids[i].to_u64()
         let slot = b.counts[id]
         b.counts[id] = slot + 1u32
         b.nids[i] = slot
-        by_rec[b.recs[i].to_u64()] = slot
+        let r = b.recs[i].to_u64()
+        if by_rec[r] == NONE { by_rec[r] = slot } else { links.push((r << 32u32) | slot.to_u64()) }
         i += 1u64
     }
     b.counts = []
@@ -194,6 +201,10 @@ pub fn Builder.finish(move b: Builder) -> Sections {
         rec[slot] = b.recs[i]
         i += 1u64
     }
+    links.sort_by { (a: u64, c: u64) -> std.Ordering => a.cmp(c) }
+    let link_rec: Vec<u32> = Vec.with_capacity<u32>(links.len())
+    let link: Vec<u32> = Vec.with_capacity<u32>(links.len())
+    for x in links { link_rec.push((x >> 32u32).to_u32()); link.push((x & 0xffffffffu64).to_u32()) }
     b.offs.push(b.name_bytes.to_u32())
     Sections {
         names: b.masks.len().to_u32(),
@@ -205,6 +216,8 @@ pub fn Builder.finish(move b: Builder) -> Sections {
         parent: move parent,
         rec: move rec,
         by_rec: move by_rec,
+        link_rec: move link_rec,
+        link: move link,
     }
 }
 
@@ -220,6 +233,7 @@ pub fn header(s: Sections, name_bytes: u64, serial: u64, journal: u64, next_usn:
     out.push_u64_le(journal)
     out.push_u64_le(next_usn)
     out.push_u32_le(letter.to_u32())
+    out.push_u32_le(s.link.len().to_u32())
     while out.len() < HEADER { out.push_byte(0u8) }
     std.bytes.Bytes.into_vec(move out)
 }
@@ -236,6 +250,8 @@ struct Extra {
     dir: bool = false
     hidden: bool = false
     dead: bool = false
+    // Another name of the same file in the overlay: its place + 1, or 0.
+    next: u64 = 0u64
 }
 
 pub struct Image {
@@ -254,6 +270,9 @@ pub struct Image {
     parent_at: u64 = 0u64
     rec_at: u64 = 0u64
     by_rec_at: u64 = 0u64
+    links: u64 = 0u64
+    link_rec_at: u64 = 0u64
+    link_at: u64 = 0u64
     // Overlay: entries changed or deleted since the file was written.
     gone: Vec<u64> = []
     gone_n: u64 = 0u64
@@ -286,7 +305,10 @@ pub fn Image.open(base: u64, size: u64) -> Option<Image> needs { std.Unsafe } {
     let parent_at = first_at + (names + 1u64) * 4u64
     let rec_at = parent_at + entries * 4u64
     let by_rec_at = rec_at + entries * 4u64
-    if by_rec_at + (max_rec + 1u64) * 4u64 != base + size { return .None }
+    let links = u32_at(base, 13u64).to_u64()
+    let link_rec_at = by_rec_at + (max_rec + 1u64) * 4u64
+    let link_at = link_rec_at + links * 4u64
+    if link_at + links * 4u64 != base + size { return .None }
     if u32_at(off_at, names).to_u64() != bytes || u32_at(first_at, names).to_u64() != entries { return .None }
     let root = std.bytes.Bytes.new()
     root.push_byte(letter.to_u8())
@@ -299,7 +321,7 @@ pub fn Image.open(base: u64, size: u64) -> Option<Image> needs { std.Unsafe } {
         next_usn: u64_at(base + 40u64),
         names, entries, max_rec,
         name_at: base + HEADER,
-        mask_at, off_at, first_at, parent_at, rec_at, by_rec_at,
+        mask_at, off_at, first_at, parent_at, rec_at, by_rec_at, links, link_rec_at, link_at,
         gone: Vec.filled(entries / 64u64 + 1u64, 0u64),
     })
 }
@@ -336,25 +358,85 @@ fn Image.push_name(m: Image, id: u64, mut out: std.bytes.Bytes) needs { std.Unsa
     while i < end { out.push_byte(u8_at(m.name_at, i)); i += 1u64 }
 }
 
+// First of this record's items in the link table.
+fn Image.links_from(m: Image, rec: u32) -> u64 needs { std.Unsafe } {
+    let lo: u64 = 0u64
+    let hi = m.links
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if u32_at(m.link_rec_at, mid) < rec { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+fn Image.drop_entry(mut m: Image, e: u64) {
+    if e >= m.entries || m.is_gone(e) { return }
+    m.gone[e / 64u64] = m.gone[e / 64u64] | (1u64 << (e % 64u64).to_u32())
+    m.gone_n += 1u64
+}
+
+/// Every name this file is listed under now: (parent record, name).
+pub fn Image.names_of(m: Image, rec: u32) -> Vec<(u32, str)> needs { std.Unsafe } {
+    let out: Vec<(u32, str)> = []
+    let entries: Vec<u64> = []
+    match m.entry_of(rec) { .Some(e) => entries.push(e), .None => {} }
+    let i = m.links_from(rec)
+    while i < m.links && u32_at(m.link_rec_at, i) == rec { entries.push(u32_at(m.link_at, i).to_u64()); i += 1u64 }
+    for e in entries {
+        if e >= m.entries || m.is_gone(e) { continue }
+        let up = u32_at(m.parent_at, e) & INDEX
+        let name = std.bytes.Bytes.new()
+        m.push_name(m.name_of(e), mut name)
+        out.push((if up == ROOT { ROOT_REC } else if up == LOST { NONE } else { u32_at(m.rec_at, up.to_u64()) }, name.to_str() ?? ""))
+    }
+    let at = match m.extra_by_rec.lookup(rec) { .Some(k) => k + 1u64, .None => 0u64 }
+    while at != 0u64 {
+        let x = m.extra[at - 1u64]
+        out.push((x.parent, x.name.clone()))
+        at = x.next
+    }
+    out
+}
+
+/// One more name for a file.
+pub fn Image.add_name(mut m: Image, rec: u32, parent: u32, name: str, dir: bool, hidden: bool) {
+    if name.len() == 0u64 { return }
+    let next = match m.extra_by_rec.lookup(rec) { .Some(k) => k + 1u64, .None => 0u64 }
+    let row = Extra { rec, parent, name: name.clone(), dir, hidden, next }
+    let at = m.extra.len()
+    if m.spare.len() > 0u64 {
+        at = m.spare.pop() catch { std.NotFound { .. } => 0u64 }
+        m.extra[at] = move row
+    } else { m.extra.push(move row) }
+    m.extra_by_rec.insert(rec, at)
+    m.extra_live += 1u64
+}
+
+/// A file with several names changed: these are all of them now.
+pub fn Image.set_names(mut m: Image, rec: u32, names: Vec<(u32, str)>, dir: bool, hidden: bool) needs { std.Unsafe } {
+    let had = m.names_of(rec)
+    let same = had.len() == names.len()
+    if same { for n in names { if !had.contains(n) { same = false } } }
+    if same { return }
+    m.remove(rec)
+    for n in names { m.add_name(rec, n.0, n.1, dir, hidden) }
+}
+
 pub fn Image.remove(mut m: Image, rec: u32) needs { std.Unsafe } {
-    match m.extra_by_rec.lookup(rec) {
-        .Some(i) => {
-            // Programs make and delete files all day: without reuse, every
-            // one of them would stay in memory until the next rewrite.
-            if !m.extra[i].dead { m.extra[i] = Extra { dead: true }; m.extra_live -= 1u64; m.spare.push(i) }
-            let _ = m.extra_by_rec.remove(rec)
-        },
-        .None => {},
+    let at = match m.extra_by_rec.lookup(rec) { .Some(i) => i + 1u64, .None => 0u64 }
+    if at != 0u64 { let _ = m.extra_by_rec.remove(rec) }
+    while at != 0u64 {
+        // Programs make and delete files all day: without reuse, every one of
+        // them would stay in memory until the next rewrite.
+        let i = at - 1u64
+        at = m.extra[i].next
+        m.extra[i] = Extra { dead: true }
+        m.extra_live -= 1u64
+        m.spare.push(i)
     }
-    match m.entry_of(rec) {
-        .Some(e) => {
-            if !m.is_gone(e) {
-                m.gone[e / 64u64] = m.gone[e / 64u64] | (1u64 << (e % 64u64).to_u32())
-                m.gone_n += 1u64
-            }
-        },
-        .None => {},
-    }
+    match m.entry_of(rec) { .Some(e) => m.drop_entry(e), .None => {} }
+    let i = m.links_from(rec)
+    while i < m.links && u32_at(m.link_rec_at, i) == rec { m.drop_entry(u32_at(m.link_at, i).to_u64()); i += 1u64 }
 }
 
 /// Create, rename or change one record.
@@ -370,16 +452,7 @@ pub fn Image.upsert(mut m: Image, rec: u32, parent: u32, name: str, dir: bool, h
         },
     }
     m.remove(rec)
-    let row = Extra { rec, parent, name: name.clone(), dir, hidden }
-    if m.spare.len() > 0u64 {
-        let i = m.spare.pop() catch { std.NotFound { .. } => 0u64 }
-        m.extra[i] = move row
-        m.extra_by_rec.insert(rec, i)
-    } else {
-        m.extra_by_rec.insert(rec, m.extra.len())
-        m.extra.push(move row)
-    }
-    m.extra_live += 1u64
+    m.add_name(rec, parent, name, dir, hidden)
 }
 
 fn Image.same(m: Image, e: u64, parent: u32, name: str) -> bool needs { std.Unsafe } {
@@ -780,7 +853,7 @@ fn image_bytes(move b: Builder) -> Vec<u8> {
     out.push_bytes(header(s, n, 7u64, 8u64, 9u64, 67u8).view_of())
     out.push_bytes(names.view_of())
     for _ in 0u64..padding(n) { out.push_byte(0u8) }
-    for part in [s.mask, s.off, s.first, s.parent, s.rec, s.by_rec] {
+    for part in [s.mask, s.off, s.first, s.parent, s.rec, s.by_rec, s.link_rec, s.link] {
         for w in part { out.push_u32_le(w) }
     }
     std.bytes.Bytes.into_vec(move out)
@@ -874,5 +947,44 @@ test "files that come and go leave nothing behind" {
         assert paths(m, "kept-report").len() == 1u64
         assert paths(m, "scratch").len() == 0u64
         keep(bytes)
+    } }
+}
+
+test "a file with several names is found under each" {
+    provide { std.Unsafe } { provide { Mem } {
+        let b = Builder.new(16u64)
+        b.add(20u32, 5u32, "one", true, false)
+        b.add(21u32, 5u32, "two", true, false)
+        b.add(30u32, 20u32, "linked report.txt", false, false)
+        b.add(30u32, 21u32, "linked report.txt", false, false)
+        b.add(30u32, 21u32, "same report.txt", false, false)
+        b.add(31u32, 21u32, "other report.txt", false, false)
+        let bytes = image_bytes(move b)
+        defer keep(bytes)
+        let .Some(m) = Image.open(Mem.address(bytes.view_of(), bytes.view_of(), 0u64), bytes.len()) else { assert false; return }
+        assert paths(m, "report").len() == 4u64
+        assert m.names_of(30u32).len() == 3u64 && m.names_of(31u32).len() == 1u64 && m.names_of(99u32).len() == 0u64
+        // Nothing new.
+        m.set_names(30u32, [(21u32, "same report.txt"), (20u32, "linked report.txt"), (21u32, "linked report.txt")], false, false)
+        assert m.changes() == 0u64
+        // One link removed, one added.
+        m.set_names(30u32, [(20u32, "linked report.txt"), (20u32, "new report.txt")], false, false)
+        let now = paths(m, "report")
+        assert now.len() == 3u64
+        assert now.contains("C:\\one\\linked report.txt") && now.contains("C:\\one\\new report.txt")
+        assert !now.contains("C:\\two\\linked report.txt")
+        m.set_names(30u32, [(21u32, "last report.txt")], false, false)
+        assert paths(m, "report").len() == 2u64 && m.extra_live == 1u64
+        // A rewrite keeps every name.
+        m.set_names(31u32, [(20u32, "a report.txt"), (21u32, "b report.txt")], false, false)
+        let c = Builder.new(16u64)
+        m.copy_into(mut c, 0u64, 1000000u64)
+        let again = image_bytes(move c)
+        defer keep(again)
+        let .Some(m2) = Image.open(Mem.address(again.view_of(), again.view_of(), 0u64), again.len()) else { assert false; return }
+        assert paths(m2, "report").len() == 3u64 && m2.names_of(31u32).len() == 2u64
+        m2.remove(31u32)
+        assert paths(m2, "report").len() == 1u64
+        assert m2.live() == 3u64
     } }
 }

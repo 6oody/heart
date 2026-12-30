@@ -32,6 +32,16 @@ Check 'forgets a deleted file' (Wait-For 30 { (Find "heart-e2e-renamed-$PID") -e
 Check 'the Home key helper runs in the signed-in session' (Wait-For 45 { @(Get-Process heart-indexer | Where-Object SessionId -ne 0).Count -eq 1 })
 "::notice::this session: $((Get-Process -Id $PID).SessionId) explorer: $((Get-Process explorer -ErrorAction SilentlyContinue | ForEach-Object SessionId) -join ',') task: $((schtasks /query /tn "Heart Home key" /fo csv /nh) -join ' ')"
 "::notice::sessions: $((Get-Process heart-indexer | ForEach-Object { "$($_.SessionId):$([math]::Round($_.PrivateMemorySize64/1MB,1))MB" }) -join ' ')"
+# Hard links: one file, several names
+$l="C:\heart-e2e-links-$PID"; New-Item -ItemType Directory "$l\a","$l\b" -Force | Out-Null; 'x' | Out-File "$l\a\linkone-$PID.txt"
+cmd /c mklink /H "$l\b\linktwo-$PID.txt" "$l\a\linkone-$PID.txt" | Out-Null
+Check 'finds both names of a hard-linked file' (Wait-For 30 { (Find "linkone-$PID") -eq 1 -and (Find "linktwo-$PID") -eq 1 })
+Rename-Item "$l\b\linktwo-$PID.txt" "linkthree-$PID.txt"
+Check 'follows a rename of one link' (Wait-For 30 { (Find "linkone-$PID") -eq 1 -and (Find "linkthree-$PID") -eq 1 -and (Find "linktwo-$PID") -eq 0 })
+Remove-Item "$l\a\linkone-$PID.txt"
+Check 'forgets one link and keeps the other' (Wait-For 30 { (Find "linkone-$PID") -eq 0 -and (Find "linkthree-$PID") -eq 1 })
+Remove-Item $l -Recurse; Check 'forgets the last one' (Wait-For 30 { (Find "linkthree-$PID") -eq 0 })
+$both=@(fsutil hardlink list C:\Windows\System32\notepad.exe).Count; "::notice::names of notepad.exe on disk $both, found $(Find 'notepad.exe')"
 # Home, through Windows and the real hook
 $t=(& "$PSScriptRoot\home.ps1" $exe $Out) -join "`n"; $t; "::notice::$($t -replace '\r?\n',' / ')"
 Check 'Home opens and closes, 4 of 4' ($t -match 'Home opens/closes' -and $t -notmatch 'FAIL' -and $t -match 'alive=True')

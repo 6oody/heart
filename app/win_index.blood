@@ -39,6 +39,7 @@ const ERROR_IO_PENDING: u32 = 997u32
 const WAIT_TIMEOUT: u32 = 258u32
 
 // FSCTL codes (winioctl.h).
+const FSCTL_GET_NTFS_FILE_RECORD: u32 = 0x00090068u32
 const FSCTL_GET_NTFS_VOLUME_DATA: u32 = 0x00090064u32
 const FSCTL_ENUM_USN_DATA: u32 = 0x000900b3u32
 const FSCTL_CREATE_USN_JOURNAL: u32 = 0x000900e7u32
@@ -507,6 +508,7 @@ fn end_file(out: u64, move b: heimdall_blood.store.Builder, serial: u64, journal
     let s = heimdall_blood.store.Builder.finish(move b)
     ok = ok && write_words(out, s.mask) && write_words(out, s.off) && write_words(out, s.first)
         && write_words(out, s.parent) && write_words(out, s.rec) && write_words(out, s.by_rec)
+        && write_words(out, s.link_rec) && write_words(out, s.link)
         && WinIndex.flush(out) != 0i32
         && WinIndex.seek(out, 0i64, 0u64, 0u32) != 0i32
         && write_all(out, heimdall_blood.store.header(s, bytes, serial, journal, next_usn, letter).view_of())
@@ -618,7 +620,7 @@ fn read_table(volume: u64, mut b: heimdall_blood.store.Builder, out: u64, mut sv
             all.view_of()[0u64..std.num.min(all.len(), listed.2)].to_vec()
         },
     }
-    for rec in heimdall_blood.mft.listed_records(list.view_of()) {
+    for rec in heimdall_blood.mft.listed_records(list.view_of(), 0x80u64) {
         let at = heimdall_blood.mft.place(runs, rec * record, cluster)
         if at == 0xffffffffffffffffu64 { return false }
         let from = at / block * block
@@ -651,11 +653,15 @@ fn read_table(volume: u64, mut b: heimdall_blood.store.Builder, out: u64, mut sv
                     if heimdall_blood.mft.mend(mut page.items.slice_mut(at, at + record), 512u64) {
                         let r = heimdall_blood.mft.read(page.view_of()[at..at + record])
                         if r.in_use && r.units > 0u64 && r.parent < 0x3ffffffeu64 {
-                            put_name(page.view_of(), at + r.name_at, r.units, mut name)
-                            if r.base == 0u64 {
-                                b.add(rec.to_u32(), r.parent.to_u32(), name.view_of(), r.dir, r.hidden)
-                            } else if r.base < 0x3ffffffeu64 {
-                                late.push((r.base.to_u32(), r.parent.to_u32(), name.view_of().to_vec()))
+                            // A file has one name for each of its hard links.
+                            for n in heimdall_blood.mft.names(page.view_of()[at..at + record]) {
+                                if n.0 >= 0x3ffffffeu64 { continue }
+                                put_name(page.view_of(), at + n.1, n.2, mut name)
+                                if r.base == 0u64 {
+                                    b.add(rec.to_u32(), n.0.to_u32(), name.view_of(), r.dir, r.hidden)
+                                } else if r.base < 0x3ffffffeu64 {
+                                    late.push((r.base.to_u32(), n.0.to_u32(), name.view_of().to_vec()))
+                                }
                             }
                         } else if r.in_use && r.dir && r.base == 0u64 { let _ = folders.insert(rec.to_u32()) }
                     } else { bad += 1u64 }
@@ -668,11 +674,7 @@ fn read_table(volume: u64, mut b: heimdall_blood.store.Builder, out: u64, mut sv
             if sv.stopping() { return true }
         }
     }
-    let known: Set<u32> = Set.new()
-    if late.len() > 0u64 { for rec in b.records() { let _ = known.insert(rec) } }
-    for x in late {
-        if known.insert(x.0) { b.add(x.0, x.1, x.2.view_of(), folders.contains(x.0), false) }
-    }
+    for x in late { b.add(x.0, x.1, x.2.view_of(), folders.contains(x.0), false) }
     // A few torn records are normal on a live volume; many mean a mistake.
     seen > 0u64 && bad * 100u64 < seen
 }
@@ -776,6 +778,47 @@ fn rewrite(d: Disk, mut sv: Server, disks: Vec<Disk>) -> bool needs { WinIndex, 
 
 /// Apply journal records since the last call. False when the journal no
 /// longer reaches back that far (the drive must be indexed again).
+// One record of the file table, mended; None when it is not in use any more.
+fn file_record(volume: u64, rec: u64) -> Option<Vec<u8>> needs { WinIndex } {
+    let input: Vec<u8> = Vec.filled(8u64, 0u8)
+    put_u64(mut input.view_of_mut(), 0u64, rec)
+    let out: Vec<u8> = Vec.filled(4200u64, 0u8)
+    let got = ioctl(volume, FSCTL_GET_NTFS_FILE_RECORD, input.view_of(), mut out.view_of_mut()) ?? 0u64
+    // Windows answers with the nearest used record below a free one.
+    if got < 60u64 || u64_at(out.view_of(), 0u64) & 0xffffffffffffu64 != rec { return .None }
+    let n = std.num.min(u32_at(out.view_of(), 8u64).to_u64(), got - 12u64)
+    let b: Vec<u8> = out.view_of()[12u64..12u64 + n].to_vec()
+    // Windows has usually mended it already; then this changes nothing.
+    let _ = heimdall_blood.mft.mend(mut b.view_of_mut(), 512u64)
+    .Some(move b)
+}
+
+// All names of a file: empty when it is gone, None when they cannot be told.
+fn file_names(volume: u64, rec: u32) -> Option<Vec<(u32, str)>> needs { WinIndex } {
+    let names: Vec<(u32, str)> = []
+    let .Some(own) = file_record(volume, rec.to_u64()) else { return .Some(names) }
+    let parts: Vec<Vec<u8>> = []
+    let list = heimdall_blood.mft.attribute_list(own.view_of())
+    match list.0 {
+        .Some(bytes) => for more in heimdall_blood.mft.listed_records(bytes.view_of(), 0x30u64) {
+            if more == rec.to_u64() { continue }
+            match file_record(volume, more) { .Some(b) => parts.push(move b), .None => return .None }
+        },
+        // A list too long for the record itself: hundreds of links.
+        .None => if list.1.len() > 0u64 { return .None },
+    }
+    parts.push(move own)
+    let text = std.bytes.Bytes.new()
+    for b in parts {
+        for n in heimdall_blood.mft.names(b.view_of()) {
+            if n.0 >= 0x3ffffffeu64 { continue }
+            put_name(b.view_of(), n.1, n.2, mut text)
+            names.push((n.0.to_u32(), text.to_str() ?? ""))
+        }
+    }
+    .Some(names)
+}
+
 fn Disk.follow(mut d: Disk) -> bool needs { WinIndex, std.Unsafe } {
     if d.handle == 0u64 || d.image.journal == 0u64 { return true }
     let out: Vec<u8> = Vec.filled(262144u64, 0u8)
@@ -797,7 +840,16 @@ fn Disk.follow(mut d: Disk) -> bool needs { WinIndex, std.Unsafe } {
                     if r.reason & USN_REASON_FILE_DELETE != 0u32 {
                         d.image.remove(r.rec)
                     } else {
-                        d.image.upsert(r.rec, r.parent, r.name, r.attrs & ATTR_DIRECTORY != 0u32, r.attrs & ATTR_HIDDEN != 0u32)
+                        let dir = r.attrs & ATTR_DIRECTORY != 0u32
+                        let hidden = r.attrs & ATTR_HIDDEN != 0u32
+                        // The journal names one link; the file's record has all.
+                        let had = if dir { 1u64 } else { d.image.names_of(r.rec).len() }
+                        if !dir && (had > 1u64 || r.reason & USN_REASON_HARD_LINK_CHANGE != 0u32) {
+                            match file_names(d.handle, r.rec) {
+                                .Some(names) => if names.len() == 0u64 { d.image.remove(r.rec) } else { d.image.set_names(r.rec, names, dir, hidden) },
+                                .None => if !d.image.names_of(r.rec).contains((r.parent, r.name.clone())) { d.image.add_name(r.rec, r.parent, r.name, dir, hidden) },
+                            }
+                        } else { d.image.upsert(r.rec, r.parent, r.name, dir, hidden) }
                     }
                 },
                 .None => {},

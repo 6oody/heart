@@ -77,6 +77,25 @@ pub fn read(b: [u8]) -> Record {
     r
 }
 
+/// Every long name in a mended record: (parent, place, UTF-16 units).
+pub fn names(b: [u8]) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    if u16_at(b, 22u64) & 1u64 == 0u64 { return out }
+    let at = u16_at(b, 20u64)
+    while at + 24u64 <= b.len() {
+        let kind = u32_at(b, at)
+        let len = u32_at(b, at + 4u64)
+        if kind > 0x30u64 || len < 24u64 || at + len > b.len() { break }
+        let body = at + u16_at(b, at + 20u64)
+        if kind == 0x30u64 && b[at + 8u64] == 0u8 && body + 66u64 <= at + len {
+            let units = b[body + 64u64].to_u64()
+            if b[body + 65u64] != 2u8 && units > 0u64 && body + 66u64 + units * 2u64 <= at + len { out.push((u64_at(b, body) & RECORD, body + 66u64, units)) }
+        }
+        at += len
+    }
+    out
+}
+
 /// A stretch of the table on the volume, in clusters.
 @derive(Copy) pub struct Run { pub vcn: u64 = 0u64, pub lcn: u64 = 0u64, pub count: u64 = 0u64 }
 
@@ -120,15 +139,15 @@ pub fn data_runs(b: [u8], mut runs: Vec<Run>) -> bool {
     true
 }
 
-/// Records holding more of the table's extents, from its attribute list
-/// (`list` = the list's own bytes).
-pub fn listed_records(list: [u8]) -> Vec<u64> {
+/// Records holding more of an attribute (0x80 data, 0x30 names), from the
+/// attribute list (`list` = the list's own bytes).
+pub fn listed_records(list: [u8], kind: u64) -> Vec<u64> {
     let out: Vec<u64> = []
     let at: u64 = 0u64
     while at + 26u64 <= list.len() {
         let len = u16_at(list, at + 4u64)
         if len < 26u64 { break }
-        if u32_at(list, at) == 0x80u64 {
+        if u32_at(list, at) == kind {
             let rec = u64_at(list, at + 16u64) & RECORD
             if rec != 0u64 && !out.contains(rec) { out.push(rec) }
         }
@@ -237,6 +256,8 @@ test "mft record: long name, parent, flags" {
     assert r.parent == 0x321u64
     assert r.units == 21u64
     assert u16_at(b.view_of(), r.name_at) == 81u64
+    // The 8.3 alias is not a name of its own.
+    assert names(b.view_of()).len() == 1u64
     let torn = sample("a", true)
     torn[1022u64] = 1u8
     assert !mend(mut torn, 512u64)
@@ -249,6 +270,7 @@ test "mft record: long name, parent, flags" {
         seed = (seed * 48271u64) % 2147483647u64
         c[seed % 300u64] = (seed >> 8u32 & 255u64).to_u8()
         if mend(mut c, 512u64) {
+            for n in names(c.view_of()) { assert n.1 + n.2 * 2u64 <= 1024u64 }
             let x = read(c.view_of())
             assert x.name_at + x.units * 2u64 <= 1024u64
             let runs: Vec<Run> = []
