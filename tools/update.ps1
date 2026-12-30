@@ -1,21 +1,18 @@
-# Updates the installed, running Heart through its own settings page and checks
-# the result: update.ps1 <heart.exe> <expected version> [-ClearRecents]
-param($Exe,$Expect,[switch]$ClearRecents)
+# Self-update test on a separate copy, never on the installed Heart:
+# update.ps1 <older heart.exe> <test folder> <expected version>
+param($Old,$Dir,$Expect)
 Add-Type 'using System;using System.Runtime.InteropServices; public class U{
 [DllImport("user32.dll",CharSet=CharSet.Unicode)]public static extern IntPtr FindWindow(string c,string t);
-[DllImport("user32.dll",CharSet=CharSet.Unicode)]public static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);
-[DllImport("user32.dll")]public static extern bool IsWindowVisible(IntPtr h);}'
-function Send($m,$w){ [void][U]::PostMessage($script:h,$m,[IntPtr]$w,[IntPtr]0); Start-Sleep -Milliseconds 40 }
+[DllImport("user32.dll",CharSet=CharSet.Unicode)]public static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);}'
+New-Item -ItemType Directory -Force $Dir | Out-Null; $exe="$Dir\heart.exe"; Copy-Item $Old $exe -Force; $was=(Get-FileHash $exe).Hash
+$p=Start-Process $exe -ArgumentList '--trial --background' -PassThru -WindowStyle Hidden; Start-Sleep 4; $h=[U]::FindWindow('HeartTrial','Heart')
+function Send($m,$w){ [void][U]::PostMessage($h,$m,[IntPtr]$w,[IntPtr]0); Start-Sleep -Milliseconds 40 }
 function Type-Text($t){ foreach($c in $t.ToCharArray()){ Send 0x102 ([int]$c) } }
-function Open-Settings{ Send 0x8002 0; Start-Sleep -Milliseconds 500; Type-Text 'heart settings'; Start-Sleep -Milliseconds 400; Send 0x100 13; Start-Sleep -Milliseconds 400 }
-$h=[U]::FindWindow('HeartWindow','Heart'); $id=(Get-Process heart | Where-Object Path -eq $Exe).Id; $was=(Get-FileHash $Exe).Hash
-"before: pid=$id $($was.Substring(0,12))"
-if($ClearRecents){ Open-Settings; Type-Text 'clear'; Start-Sleep -Milliseconds 300; Send 0x100 13; Start-Sleep -Milliseconds 300; Send 0x100 27; Send 0x100 27; Start-Sleep 1 }
-Open-Settings; Type-Text 'software'; Start-Sleep -Milliseconds 300; Send 0x100 13   # Check Now
-Start-Sleep 5; Send 0x100 13                                                        # Install
-$sw=[Diagnostics.Stopwatch]::StartNew(); while($sw.Elapsed.TotalSeconds -lt 60 -and (Get-FileHash $Exe -ErrorAction SilentlyContinue).Hash -eq $was){ Start-Sleep -Milliseconds 500 }
-Start-Sleep 5; $now=(Get-FileHash $Exe).Hash; $p=Get-Process heart -ErrorAction SilentlyContinue | Where-Object Path -eq $Exe
-"after:  pid=$($p.Id) $($now.Substring(0,12)) in $([int]$sw.Elapsed.TotalSeconds) s; running one copy: $(@($p).Count -eq 1); restarted: $($p.Id -ne $id)"
+Send 0x8002 0; Start-Sleep -Milliseconds 500; Type-Text 'heart settings'; Start-Sleep -Milliseconds 400; Send 0x100 13; Start-Sleep -Milliseconds 500
+Type-Text 'software'; Start-Sleep -Milliseconds 300; Send 0x100 13; Start-Sleep 5; Send 0x100 13   # Check Now, then Install
+$sw=[Diagnostics.Stopwatch]::StartNew(); while($sw.Elapsed.TotalSeconds -lt 60 -and (Get-FileHash $exe -ErrorAction SilentlyContinue).Hash -eq $was){ Start-Sleep -Milliseconds 250 }
+Start-Sleep 3; $now=(Get-FileHash $exe).Hash
 $sum=(Invoke-WebRequest "https://github.com/6oody/heart/releases/download/v$Expect/SHA256SUMS.txt" -UseBasicParsing).Content; if($sum -is [byte[]]){ $sum=[Text.Encoding]::UTF8.GetString($sum) }
-"is the published $Expect build: $($sum -match $now.ToLower())"
-"left over: $((Get-ChildItem (Split-Path $Exe) -Filter 'heart.exe.*').Name -join ', ')"
+"replaced in $([int]$sw.Elapsed.TotalSeconds) s: $($now -ne $was); is the published $Expect build: $($sum -match $now.ToLower()); old process ended: $($p.HasExited)"
+$t=Start-Process $exe 'selftest' -PassThru; [void]$t.WaitForExit(30000); "new copy runs: exit $($t.ExitCode)"
+if(-not $p.HasExited){ Stop-Process -Id $p.Id }
