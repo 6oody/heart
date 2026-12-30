@@ -51,15 +51,25 @@ self-test on your PC.
 
 Measured on an i5-3570 with 4.3 million files:
 
-- Hidden: about 20 MB of private memory after a few minutes, and no CPU use.
-- Search service: about 7 to 15 MB of private memory. The index is a memory-mapped file
+- Opens in about 15 to 80 ms, also after a long break.
+- Memory: about 12 MB private while hidden, 26 MB while open, and no CPU use while nothing moves.
+- Search service: about 15 MB of private memory. The index is a memory-mapped file
   (about 100 MB on disk), so Windows can take its pages back at any time.
 - A search over all files takes roughly 20 to 45 ms for most queries.
+
+## Accessible
+
+Narrator, NVDA and other screen readers read the search field, the best match and every result, and voice
+control can type and choose. Heart follows Windows' high contrast, animation and transparency settings.
 
 ## Privacy and safety
 
 No telemetry. The search service runs as SYSTEM because reading the NTFS file table needs it, so its
 program and index live in Program Files, where only administrators can change them.
+
+Setting up file search also adds the scheduled task "Heart Home key". Windows hides the keyboard from
+ordinary programs while an administrator program is in front, so a small helper with your administrator
+rights asks Windows for the Home key, and only that key, during that time. It cannot see other keys.
 
 ## Build
 
