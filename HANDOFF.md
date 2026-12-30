@@ -50,7 +50,7 @@ it with `schtasks /run /tn HeartLaunch`. After a change to the service, also run
 
 - **Index.** Each distinct name is stored once and entries are grouped by name. A 32-bit letter mask
   skips most names. The file is mapped, so its pages are file cache and not private memory. Changes from
-  the USN journal sit in an overlay; past 100 000 changes the file is rewritten while nobody searches.
+  the USN journal sit in an overlay; past 25 000 changes the file is rewritten while nobody searches.
 - **Indexing.** The file table is read raw in 1 MB blocks: H: (1.6 million files, hard disk) took about
   25 s, against 15 minutes through FSCTL_ENUM_USN_DATA, which stays as the fallback. Timings are in
   `C:\Program Files\Heart\indexer.log`. An existing USN journal is never resized.
@@ -75,8 +75,18 @@ it with `schtasks /run /tn HeartLaunch`. After a change to the service, also run
   unpacks a block frees it. A newer search replaces a waiting one.
 - **Glass.** Text and icons are drawn on a flat average colour; the shader recovers their alpha and puts
   them over the real glass. The selected row is drawn on flat accent and rounded in the shader.
-- **Memory.** Surfaces are freed on hide; the D3D device goes after 5 minutes hidden (about 190 ms to make
-  again).
+- **Memory.** Surfaces are freed on hide. `stay_ready` sets a floor for resident pages, so a long break does
+  not page Heart out.
+- **Renderer.** Up to 200 % scale the shaders run on WARP, Windows' software renderer: ready in 30 ms and
+  55 MB lighter than a graphics driver. Larger panels use the card (and give it back after 5 minutes).
+  Order of work: capture, `blur` once per open into a small picture, `ps` once per panel shape into the kept
+  glass, `over` for each frame; while it fades in, `ps` draws everything. Only changed rows are uploaded and
+  drawn. `redraw-test` compares every partial frame with a full one, `scale-test` moves between scales.
+- **Accessibility.** `uia.blood` (UI Automation) and `access.blood` (Active Accessibility) answer from one
+  "scene" that `launcher.put_scene` writes, only after something asked. `read_out` decides what is spoken.
+- **Home, three ways in.** The hook; the same key as a system hotkey for what the hook misses; and
+  `key.blood`, a helper with administrator rights that the scheduled task "Heart Home key" starts from
+  Program Files. Heart lends it the hotkey while an administrator program is in front. The log says which.
 - **Updates.** `latest.txt` of the newest release gives version, size and SHA-256 (0.3.2 and earlier read the
   API instead, so releases keep the asset name `heart.exe`). The download must match, come from this
   repository's releases and pass `selftest`; then the running exe is renamed and the new one started. A
@@ -91,15 +101,16 @@ it with `schtasks /run /tn HeartLaunch`. After a change to the service, also run
 - **Testing inside packaged apps.** A shell inside an MSIX app (such as Claude) sees a private copy of
   `%APPDATA%`; Heart started from there does not touch the real one.
 
-## State (30 Dec 2026)
+## State (30 Dec 2026, evening)
 
-- Published: 0.3.3, built, tested, installed and uninstalled by GitHub before release.
-- The owner's PC still runs 0.3.1 with the first service build. Settings, Software Update installs 0.3.3;
-  after that Settings, File Search updates the service (Windows asks).
-- Self-update was run for real on separate copies: 0.3.1 to 0.3.2 and 0.3.2 to 0.3.3 (`tools/update.ps1`).
-- Home passes `tools/home.ps1` here and on GitHub's machine. The owner has not confirmed a press yet.
-- Benchmarks and gaps: `docs/BENCHMARKS.md`. 52 unit tests.
-- Tried and rejected: keeping the graphics driver loaded while hidden (30 ms faster, 35 MB more).
+- Published: 0.4.0. 58 unit tests; on GitHub also install, service, Home, screens, NVDA and uninstall.
+- The owner's PC still runs 0.3.1 with the first service build. Settings, Software Update installs the new
+  one; then Settings, File Search updates the service and adds the helper (Windows asks).
+- The owner has not confirmed a Home press yet. The log of the installed copy (`heart.log`) shows opens.
+- `tools/aside.ps1` runs a test on a hidden desktop, `away.ps1` waits until nobody uses the PC. Use them:
+  tests must not interrupt the owner.
+- Pushes to `next` run everything without touching `main`; pictures and logs land on branch `ci-results`.
+- H: on the owner's PC is full (a write failed there). Work in `I:\heart-build\src`, copy back when done.
 
 ## Open
 

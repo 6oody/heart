@@ -3,7 +3,7 @@ namespace heimdall_blood.prefs
 // Settings, recent items and version numbers: plain text in, values out.
 // Reading and writing the files is the caller's job.
 
-pub const VERSION: str = "0.3.3"
+pub const VERSION: str = "0.4.0"
 
 // Raised whenever the search service itself changes, so that Heart offers to
 // update a service installed by an earlier version (which reports 0).

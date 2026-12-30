@@ -5,11 +5,13 @@
  },
  {
   "title": "First open after a break takes about 0.35 s",
-  "body": "Five minutes after hiding, Heart gives the graphics device back to save about 35 MB. Making it again takes 170 to 330 ms on a GT 1030, so that one open is slow; others take 50 to 125 ms.\n\nTried and rejected: keeping the driver's code loaded saves only about 30 ms and costs 35 MB while hidden."
+  "body": "Five minutes after hiding, Heart gives the graphics device back to save about 35 MB. Making it again takes 170 to 330 ms on a GT 1030, so that one open is slow; others take 50 to 125 ms.\n\nTried and rejected: keeping the driver's code loaded saves only about 30 ms and costs 35 MB while hidden.",
+  "done": "Fixed in 0.4.0: 15 ms instead of 219 ms on the same PC, with less memory."
  },
  {
   "title": "Screen reader support",
-  "body": "The panel is one drawn surface, so Narrator and NVDA read nothing. Expose the field, the list and the selected row through UI Automation."
+  "body": "The panel is one drawn surface, so Narrator and NVDA read nothing. Expose the field, the list and the selected row through UI Automation.",
+  "done": "Done in 0.4.0, tested with NVDA on every build."
  },
  {
   "title": "Unit and currency conversion",
@@ -25,7 +27,8 @@
  },
  {
   "title": "Test matrix: sleep and wake, several monitors, mixed scaling, low memory",
-  "body": "Rendering at 100, 120, 144 and 192 DPI is tested. Real monitors, sleep and wake, and low memory are not tested automatically yet."
+  "body": "Rendering at 100, 120, 144 and 192 DPI is tested. Real monitors, sleep and wake, and low memory are not tested automatically yet.",
+  "done": "0.4.0 tests five screens with four scales, an unplugged screen, administrator and full-screen programs, a hung process, the wake-up message and taken-away memory on every build or by script. Real sleep and exclusive full-screen games are still not tested; see docs/BENCHMARKS.md."
  },
  {
   "title": "Sign the exe",

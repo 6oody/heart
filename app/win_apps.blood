@@ -71,6 +71,7 @@ pub shareable extern service WinApps {
     @indirect fn com_buffer(f: u64, this: u64, @ptr desc: [u32], init: u64, @ptr mut out: [u64]) -> i32;
     @indirect fn com_sampler(f: u64, this: u64, @ptr desc: [u32], @ptr mut out: [u64]) -> i32;
     @indirect fn com_update(f: u64, this: u64, res: u64, sub: u32, box_: u64, @ptr data: [u32], pitch: u32, depth: u32);
+    @indirect fn com_update_part(f: u64, this: u64, res: u64, sub: u32, @ptr part: [u32], data: u64, pitch: u32, depth: u32);
     @indirect fn com_map(f: u64, this: u64, res: u64, sub: u32, kind: u32, flags: u32, @ptr mut mapped: [u64]) -> i32;
     @indirect fn com_unmap(f: u64, this: u64, res: u64, sub: u32);
     @indirect fn com_om(f: u64, this: u64, n: u32, @ptr views: [u64], depth: u64);

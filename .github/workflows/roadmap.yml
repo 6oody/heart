@@ -20,3 +20,9 @@ jobs:
             title=$(jq -r .title <<<"$item"); grep -Fxq -- "$title" have.txt && continue
             jq -r .body <<<"$item" | gh issue create --title "$title" --label roadmap --body-file -
           done
+          # Entries with "done" are closed with that note.
+          gh issue list --state open --limit 500 --label roadmap --json title,number > open.json
+          jq -c '.[] | select(.done)' docs/roadmap.json | while read -r item; do
+            title=$(jq -r .title <<<"$item"); n=$(jq -r --arg t "$title" '.[] | select(.title==$t) | .number' open.json)
+            [ -n "$n" ] && gh issue close "$n" --comment "$(jq -r .done <<<"$item")" || true
+          done

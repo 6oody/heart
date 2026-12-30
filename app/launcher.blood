@@ -2834,6 +2834,58 @@ priv fn mem_test(software: bool) -> u8
     0u8
 }
 
+// Only what changed is drawn again; every such frame must equal a full one.
+priv fn redraw_test() -> u8
+    needs {
+        heimdall_blood.work.Threads,
+        std.sys.Stdio,
+        std.sys.Fs,
+        heimdall_blood.win_window.WinWindow,
+        heimdall_blood.win_apps.WinApps,
+        heimdall_blood.win_sys.WinSys,
+    }
+{
+    let w = heimdall_blood.win_window.create(WIDTH + MARGIN * 2i32, WINDOW_H)
+    w.offscreen = true
+    w.center_on_cursor_monitor()
+    let l = synthetic_state()
+    l.light = true
+    l.accent = heimdall_blood.win_window.rgb(0u32, 122u32, 255u32)
+    w.fill_synthetic_backdrop(true)
+    let bad: u64 = 0u64
+    let n: u64 = 0u64
+    for step in 0u64..60u64 {
+        if step % 12u64 == 0u64 {
+            let q = ["o", "ch", "e", "r", "s"][step / 12u64]
+            l.query = q.clone()
+            l.field.set(q)
+            refresh_synthetic(mut l)
+            l.sel_x = l.tops[0u64].to_f64()
+        } else if step % 12u64 < 7u64 {
+            move_selection(mut l, 1i64)
+        } else if step % 12u64 < 9u64 {
+            l.scr_x = l.scr_x + 7.0
+        } else {
+            l.field.go(0u64, step % 2u64 == 0u64)
+        }
+        // Halfway through the glide too.
+        for part in [0.5f64, 1.0f64] {
+            l.sel_x += (l.tops[l.selected].to_f64() - l.sel_x) * part
+            l.caret_t0 = heimdall_blood.win_window.tick_ms()
+            w.set_caret_level((step * 37u64 % 1000u64).to_i32())
+            render(mut w, mut l)
+            let off = w.stale_pixels()
+            // The next step again starts from a partly drawn frame.
+            render(mut w, mut l)
+            n += 1u64
+            if off > 0u64 { bad += 1u64; print_line("step $step: $off stale pixels\n") }
+        }
+    }
+    print_line("$n frames, $bad wrong\n")
+    w.destroy()
+    if bad == 0u64 { 0u8 } else { 1u8 }
+}
+
 // One window that moves between screens of different scales, as the panel does
 // from one opening to the next.
 priv fn scale_test() -> u8
@@ -2862,7 +2914,10 @@ priv fn scale_test() -> u8
         let b = std.perf.now_ns()
         for _ in 0u64..30u64 { render(mut w, mut l) }
         let c = std.perf.now_ns()
-        print_line("dpi=$dpi size=${w.width}x${w.height} software=${w.software} state=${w.gpu_state} fail=${w.gpu_fail} first=${(b - a) / 100000u64} frame=${(c - b) / 3000000u64} (0.1 ms)\n")
+        for _ in 0u64..30u64 { l.scr_x += 6.0; render(mut w, mut l) }
+        let d = std.perf.now_ns()
+        l.scr_x = 0.0
+        print_line("dpi=$dpi size=${w.width}x${w.height} software=${w.software} state=${w.gpu_state} fail=${w.gpu_fail} first=${(b - a) / 100000u64} frame=${(c - b) / 3000000u64} scrolling=${(d - c) / 3000000u64} (0.1 ms)\n")
         if w.gpu_state != 2i32 || w.width != 760i32 * dpi.to_i32() / 96i32 { bad = 1u8 }
         w.free_surfaces()
         w.gpu_idle()
@@ -2947,7 +3002,7 @@ pub fn run() -> u8
     // GUI-subsystem exe: CLI modes borrow the parent terminal console
     // (no console window is ever created for the launcher itself).
     for arg in args {
-        if arg == "selftest" || arg == "--selftest" || arg == "pipe-test" || arg == "toggle-test" || arg == "mem-test" || arg == "scale-test" || arg == "core-bench" || arg == "glass-test" || arg == "glass-test-dark" || arg.starts_with("glass-test-1") || arg == "glass-test-blue" || arg == "glass-test-orange" || arg == "glass-test-spotlight" {
+        if arg == "selftest" || arg == "--selftest" || arg == "pipe-test" || arg == "toggle-test" || arg == "mem-test" || arg == "scale-test" || arg == "redraw-test" || arg == "core-bench" || arg == "glass-test" || arg == "glass-test-dark" || arg.starts_with("glass-test-1") || arg == "glass-test-blue" || arg == "glass-test-orange" || arg == "glass-test-spotlight" {
             let _ = heimdall_blood.win_window.attach_parent_console()
         }
     }
@@ -2955,6 +3010,7 @@ pub fn run() -> u8
         if arg == "selftest" || arg == "--selftest" { return selftest() }
         if arg == "--background" { background = true }
         if arg == "toggle-test" { return toggle_test() }
+        if arg == "redraw-test" { return redraw_test() }
         if arg == "scale-test" { return scale_test() }
         if arg == "mem-test" { return mem_test(args.contains("software")) }
         if arg == "glass-test" { return glass_test(false, 0u32) }
@@ -3076,7 +3132,8 @@ pub fn run() -> u8
             .None => {
                 if l.visible && advance_anim(mut l) {
                     dirty = true
-                    heimdall_blood.win_window.wait_input(8u32)
+                    // About a screen refresh; the processor draws these itself.
+                    heimdall_blood.win_window.wait_input(if w.software { 11u32 } else { 8u32 })
                 } else if l.visible {
                     let c = caret_level(heimdall_blood.win_window.tick_ms() - l.caret_t0)
                     w.present_caret(c.0)

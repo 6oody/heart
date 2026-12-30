@@ -38,7 +38,7 @@ jobs:
       - name: Self-test
         shell: pwsh
         run: |
-          foreach($t in 'selftest','glass-test','glass-test-dark','glass-test-blue','glass-test-orange','glass-test-120','glass-test-144','scale-test'){
+          foreach($t in 'selftest','glass-test','glass-test-dark','glass-test-blue','glass-test-orange','glass-test-120','glass-test-144','scale-test','redraw-test'){
             $p=Start-Process dist/heart.exe $t -PassThru -Wait; "$t exit=$($p.ExitCode)"; if($p.ExitCode){ exit 1 } }
           Remove-Item dist/*.bmp,dist/*.log -ErrorAction SilentlyContinue
       - name: Install, use and uninstall

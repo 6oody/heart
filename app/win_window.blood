@@ -366,6 +366,9 @@ pub shareable extern service WinWindow {
     fn write_file(h: u64, @ptr data: [u8], n: u32, @ptr mut done: [u32], overlapped: u64) -> i32 = "WriteFile";
     fn mem_write32(to: u64, @ptr from: [u32], n: u64) -> u64 = "memcpy";
     fn mem_writef(to: u64, @ptr from: [f32], n: u64) -> u64 = "memcpy";
+    fn mem_compare(a: u64, b: u64, n: u64) -> i32 = "memcmp";
+    fn mem_copy(to: u64, from: u64, n: u64) -> u64 = "memcpy";
+    fn heap_free(heap: u64, flags: u32, at: u64) -> i32 = "HeapFree";
     fn mem_read8(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy";
     fn addr8(@ptr of: [u8], @ptr same: [u8], n: u64) -> u64 = "memcpy";
     // D3D11 / DXGI / DirectComposition (original Heimdall glass path).
@@ -450,6 +453,10 @@ pub struct Window {
     fonts: Vec<FontSlot> = []
     masks: Vec<Mask> = []
     mask_at: Map<str, u64> = Map.new()
+    // Measured texts, by font and text; the panel asks for the same each frame.
+    sizes: Map<str, (i32, i32)> = Map.new()
+    caret_for: str = ""
+    caret_was: i32 = 0i32
     ink_dc: u64 = 0u64
     ink_bitmap: u64 = 0u64
     ink_old: u64 = 0u64
@@ -503,8 +510,19 @@ pub struct Window {
     gpu_vs: u64 = 0u64
     gpu_ps: u64 = 0u64
     gpu_blur: u64 = 0u64
-    // Frames shown since the picture last changed other than in its caret.
-    gpu_same: u32 = 0u32
+    gpu_over: u64 = 0u64
+    // The panel's glass without its content, while nothing about it changes.
+    gpu_glass_srv: u64 = 0u64
+    gpu_glass_rtv: u64 = 0u64
+    glass_for: Vec<i64> = []
+    // Heap copy of the content the card has, to find what changed; the area
+    // the last frame changed (left, top, right, bottom); and everything that,
+    // when it changes, changes every pixel.
+    sent: u64 = 0u64
+    sent_size: u64 = 0u64
+    last_area: [i32; 4] = [0i32, 0i32, 0i32, 0i32]
+    last_marks: [i32; 8] = [0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32]
+    last_whole: Vec<i64> = []
     gpu_cb: u64 = 0u64
     gpu_sampler: u64 = 0u64
     gpu_back_srv: u64 = 0u64
@@ -1446,10 +1464,15 @@ pub fn Window.set_font(mut w: Window, px: i32, weight: i32, role: str) needs { W
 pub fn Window.measure_text(mut w: Window, text: str) -> (i32, i32) needs { WinWindow } {
     w.ensure_backbuffer()
     if w.back_dc == 0u64 { return (0i32, 0i32) }
+    let key = "${w.font} $text"
+    match w.sizes.lookup(key) { .Some(had) => return had, .None => {} }
     let units = wide(text)
     let size: [i32; 2] = [0i32, 0i32]
     let _ = WinWindow.text_extent(w.back_dc, units.view_of(), (units.len() - 1u64).to_i32(), mut size)
-    ((size[0] + FINE / 2i32) / FINE, (size[1] + FINE / 2i32) / FINE)
+    let found = ((size[0] + FINE / 2i32) / FINE, (size[1] + FINE / 2i32) / FINE)
+    if w.sizes.len() >= 1500u64 { w.sizes = Map.new() }
+    w.sizes.insert(key, found)
+    found
 }
 
 pub fn Window.draw_text(mut w: Window, x: i32, y: i32, text: str, colour: u32) needs { WinWindow } {
@@ -1578,6 +1601,8 @@ fn Window.analyse(mut w: Window, units: Vec<u16>) -> u64 needs { WinWindow } {
 /// current font. In a right-to-left run it moves leftward.
 pub fn Window.caret_px(mut w: Window, text: str, at: u64) -> i32 needs { WinWindow } {
     w.ensure_backbuffer()
+    let key = "${w.font} $at $text"
+    if key == w.caret_for { return w.caret_was }
     let units = wide(text)
     let run = w.analyse(units)
     if run == 0u64 { return 0i32 }
@@ -1586,7 +1611,9 @@ pub fn Window.caret_px(mut w: Window, text: str, at: u64) -> i32 needs { WinWind
     let _ = if unit == 0i32 { WinWindow.script_x(run, 0i32, 0i32, mut x) } else { WinWindow.script_x(run, unit - 1i32, 1i32, mut x) }
     let hold: [u64; 1] = [run]
     let _ = WinWindow.script_free(mut hold)
-    if units.len() == 0u64 { 0i32 } else { (x[0] + FINE / 2i32) / FINE }
+    w.caret_for = key
+    w.caret_was = if units.len() == 0u64 { 0i32 } else { (x[0] + FINE / 2i32) / FINE }
+    w.caret_was
 }
 
 /// Byte offset of the caret nearest to `px`.
@@ -2449,8 +2476,11 @@ pub fn Window.dump_bmp(mut w: Window, path: str) -> bool needs { WinWindow } {
 /// about a millisecond to make again and several MB to keep.
 pub fn Window.free_surfaces(mut w: Window) needs { WinWindow } {
     w.free_ink()
+    w.forget_sent()
     w.masks = []
     w.mask_at = Map.new()
+    w.sizes = Map.new()
+    w.caret_for = ""
     for slot in w.fonts { let _ = WinWindow.delete_object(slot.handle) }
     if w.back_dc != 0u64 {
         let _ = WinWindow.select_object(w.back_dc, w.back_old)
@@ -2548,9 +2578,9 @@ fn Window.gpu_make_texture(mut w: Window, width: i32, height: i32, mips: bool) -
 }
 
 
-// Up to 150% scaling the processor draws a frame well inside a screen refresh;
+// Up to 200% scaling the processor draws a frame well inside a screen refresh;
 // larger panels are left to the graphics card.
-const SOFTWARE_PIXELS: i32 = 1200000i32
+const SOFTWARE_PIXELS: i32 = 2100000i32
 
 fn Window.gpu_init(mut w: Window) -> bool needs { WinWindow, heimdall_blood.win_apps.WinApps } {
     if w.gpu_state == 2i32 { return true }
@@ -2623,6 +2653,10 @@ fn Window.gpu_init(mut w: Window) -> bool needs { WinWindow, heimdall_blood.win_
     let blur: [u64; 1] = [0u64]
     if bbytes.len() == 0u64 || heimdall_blood.win_apps.WinApps.com_shader(gpu_slot(w.gpu_device, 15u64), w.gpu_device, bbytes.view_of(), bbytes.len(), 0u64, mut blur) < 0i32 { w.gpu_fail = 13i32; return false }
     w.gpu_blur = blur[0]
+    let obytes: Vec<u8> = heimdall_blood.b64.decode(heimdall_blood.shader.OVER) ?? []
+    let over: [u64; 1] = [0u64]
+    if obytes.len() == 0u64 || heimdall_blood.win_apps.WinApps.com_shader(gpu_slot(w.gpu_device, 15u64), w.gpu_device, obytes.view_of(), obytes.len(), 0u64, mut over) < 0i32 { w.gpu_fail = 13i32; return false }
+    w.gpu_over = over[0]
     // Constant buffer: 160 bytes dynamic.
     let cbd: [u32; 6] = [160u32, 2u32, 4u32, 65536u32, 0u32, 0u32]
     let cb: [u64; 1] = [0u64]
@@ -2635,7 +2669,7 @@ fn Window.gpu_init(mut w: Window) -> bool needs { WinWindow, heimdall_blood.win_
     w.gpu_sampler = sampler[0]
     w.gpu_w = w.width
     w.gpu_h = w.height
-    w.gpu_same = 0u32
+    w.forget_sent()
     w.gpu_state = 2i32
     true
 }
@@ -2651,8 +2685,8 @@ pub fn Window.gpu_teardown(mut w: Window) needs { WinWindow, heimdall_blood.win_
         let _ = heimdall_blood.win_apps.WinApps.com_one(gpu_slot(w.gpu_target, 3u64), w.gpu_target, 0u64)
         let _ = heimdall_blood.win_apps.WinApps.com0(gpu_slot(w.gpu_dcomp, 3u64), w.gpu_dcomp)
     }
-    for object in [w.gpu_rtv, w.gpu_content_srv, w.gpu_content_tex, w.gpu_back_srv, w.gpu_off_tex, w.gpu_staging,
-        w.gpu_cb, w.gpu_sampler, w.gpu_vs, w.gpu_ps, w.gpu_blur, w.gpu_visual, w.gpu_target, w.gpu_dcomp, w.gpu_swap] {
+    for object in [w.gpu_rtv, w.gpu_content_srv, w.gpu_content_tex, w.gpu_back_srv, w.gpu_glass_srv, w.gpu_glass_rtv, w.gpu_off_tex, w.gpu_staging,
+        w.gpu_cb, w.gpu_sampler, w.gpu_vs, w.gpu_ps, w.gpu_blur, w.gpu_over, w.gpu_visual, w.gpu_target, w.gpu_dcomp, w.gpu_swap] {
         gpu_release(object)
     }
     if w.gpu_ctx != 0u64 {
@@ -2665,6 +2699,9 @@ pub fn Window.gpu_teardown(mut w: Window) needs { WinWindow, heimdall_blood.win_
     w.gpu_content_srv = 0u64
     w.gpu_content_tex = 0u64
     w.gpu_back_srv = 0u64
+    w.gpu_glass_srv = 0u64
+    w.gpu_glass_rtv = 0u64
+    w.glass_for = []
     w.gpu_off_tex = 0u64
     w.gpu_staging = 0u64
     w.gpu_cb = 0u64
@@ -2672,6 +2709,7 @@ pub fn Window.gpu_teardown(mut w: Window) needs { WinWindow, heimdall_blood.win_
     w.gpu_vs = 0u64
     w.gpu_ps = 0u64
     w.gpu_blur = 0u64
+    w.gpu_over = 0u64
     w.gpu_visual = 0u64
     w.gpu_target = 0u64
     w.gpu_dcomp = 0u64
@@ -2687,13 +2725,16 @@ pub fn Window.gpu_teardown(mut w: Window) needs { WinWindow, heimdall_blood.win_
 pub fn Window.gpu_idle(mut w: Window) needs { WinWindow, heimdall_blood.win_apps.WinApps } {
     if w.gpu_state != 2i32 { return }
     let _ = heimdall_blood.win_apps.WinApps.com0(gpu_slot(w.gpu_ctx, 110u64), w.gpu_ctx)
-    for object in [w.gpu_rtv, w.gpu_content_srv, w.gpu_content_tex, w.gpu_back_srv, w.gpu_off_tex, w.gpu_staging] {
+    for object in [w.gpu_rtv, w.gpu_content_srv, w.gpu_content_tex, w.gpu_back_srv, w.gpu_glass_srv, w.gpu_glass_rtv, w.gpu_off_tex, w.gpu_staging] {
         gpu_release(object)
     }
     w.gpu_rtv = 0u64
     w.gpu_content_srv = 0u64
     w.gpu_content_tex = 0u64
     w.gpu_back_srv = 0u64
+    w.gpu_glass_srv = 0u64
+    w.gpu_glass_rtv = 0u64
+    w.glass_for = []
     w.gpu_off_tex = 0u64
     w.gpu_staging = 0u64
     let _ = heimdall_blood.win_apps.WinApps.com0(gpu_slot(w.gpu_ctx, 111u64), w.gpu_ctx)
@@ -2769,6 +2810,125 @@ fn Window.gpu_frost(mut w: Window) -> bool needs { WinWindow, heimdall_blood.win
     made
 }
 
+fn Window.gpu_params(mut w: Window, params: [f32; 40]) -> bool needs { WinWindow, heimdall_blood.win_apps.WinApps } {
+    let mapped: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    if heimdall_blood.win_apps.WinApps.com_map(gpu_slot(w.gpu_ctx, 14u64), w.gpu_ctx, w.gpu_cb, 0u32, 4u32, 0u32, mut mapped) < 0i32 { w.gpu_fail = 113i32; return false }
+    let _ = WinWindow.mem_writef(mapped[0], params, 160u64)
+    heimdall_blood.win_apps.WinApps.com_unmap(gpu_slot(w.gpu_ctx, 15u64), w.gpu_ctx, w.gpu_cb, 0u32)
+    true
+}
+
+// Render the glass alone into its own texture, unless it is there already.
+fn Window.gpu_make_glass(mut w: Window, whole: Vec<i64>, params: [f32; 40]) -> bool needs { WinWindow, heimdall_blood.win_apps.WinApps } {
+    if w.gpu_glass_srv != 0u64 && w.glass_for == whole { return true }
+    if w.gpu_glass_srv == 0u64 {
+        let desc: [u32; 11] = [w.width.to_u32(), w.height.to_u32(), 1u32, 1u32, 87u32, 1u32, 0u32, 0u32, 40u32, 0u32, 0u32]
+        let tex: [u64; 1] = [0u64]
+        let srv: [u64; 1] = [0u64]
+        let rtv: [u64; 1] = [0u64]
+        if heimdall_blood.win_apps.WinApps.com_tex(gpu_slot(w.gpu_device, 5u64), w.gpu_device, desc, 0u64, mut tex) < 0i32 { return false }
+        let made = heimdall_blood.win_apps.WinApps.com_srv(gpu_slot(w.gpu_device, 7u64), w.gpu_device, tex[0], 0u64, mut srv) >= 0i32
+            && heimdall_blood.win_apps.WinApps.com_srv(gpu_slot(w.gpu_device, 9u64), w.gpu_device, tex[0], 0u64, mut rtv) >= 0i32
+        gpu_release(tex[0])
+        if !made { gpu_release(srv[0]); return false }
+        w.gpu_glass_srv = srv[0]
+        w.gpu_glass_rtv = rtv[0]
+    }
+    let alone = params
+    alone[35] = 1.0f32
+    if !w.gpu_params(alone) { return false }
+    let clear: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    heimdall_blood.win_apps.WinApps.com_clear(gpu_slot(w.gpu_ctx, 50u64), w.gpu_ctx, w.gpu_glass_rtv, clear)
+    let to: [u64; 1] = [w.gpu_glass_rtv]
+    heimdall_blood.win_apps.WinApps.com_om(gpu_slot(w.gpu_ctx, 33u64), w.gpu_ctx, 1u32, to, 0u64)
+    let vp: [f32; 6] = [0.0f32, 0.0f32, w.width.to_f32(), w.height.to_f32(), 0.0f32, 1.0f32]
+    heimdall_blood.win_apps.WinApps.com_viewport(gpu_slot(w.gpu_ctx, 44u64), w.gpu_ctx, 1u32, vp)
+    heimdall_blood.win_apps.WinApps.com_setshader(gpu_slot(w.gpu_ctx, 9u64), w.gpu_ctx, w.gpu_ps, 0u64, 0u32)
+    let from: [u64; 2] = [w.gpu_back_srv, w.gpu_content_srv]
+    heimdall_blood.win_apps.WinApps.com_setsrv(gpu_slot(w.gpu_ctx, 8u64), w.gpu_ctx, 0u32, 2u32, from)
+    heimdall_blood.win_apps.WinApps.com_draw(gpu_slot(w.gpu_ctx, 13u64), w.gpu_ctx, 3u32, 0u32)
+    let none: [u64; 1] = [0u64]
+    heimdall_blood.win_apps.WinApps.com_om(gpu_slot(w.gpu_ctx, 33u64), w.gpu_ctx, 0u32, none, 0u64)
+    w.glass_for = whole.clone()
+    w.gpu_params(params)
+}
+
+// The smallest rectangle around two; an empty one has right < left.
+fn around(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
+    if a[2] <= a[0] || a[3] <= a[1] { return b }
+    if b[2] <= b[0] || b[3] <= b[1] { return a }
+    [std.num.min(a[0], b[0]), std.num.min(a[1], b[1]), std.num.max(a[2], b[2]), std.num.max(a[3], b[3])]
+}
+
+/// Tests: the frame just drawn, and the same one drawn in full. Returns how
+/// many pixels differ by more than the rounding of one step.
+pub fn Window.stale_pixels(mut w: Window) -> u64 needs { WinWindow, heimdall_blood.win_apps.WinApps } {
+    let partial = w.present_out.clone()
+    w.forget_sent()
+    let _ = w.gpu_present(true)
+    let bad: u64 = 0u64
+    for i in 0u64..w.present_out.len() {
+        let a = partial[i]
+        let b = w.present_out[i]
+        if a != b && (chan(a, 0u32) - chan(b, 0u32)).abs() + (chan(a, 8u32) - chan(b, 8u32)).abs() + (chan(a, 16u32) - chan(b, 16u32)).abs() > 3i32 { bad += 1u64 }
+    }
+    bad
+}
+
+fn Window.forget_sent(mut w: Window) needs { WinWindow } {
+    if w.sent != 0u64 { let _ = WinWindow.heap_free(WinWindow.process_heap(), 0u32, w.sent) }
+    w.sent = 0u64
+    w.sent_size = 0u64
+    w.last_whole = []
+    w.last_area = [0i32, 0i32, w.width, w.height]
+}
+
+// Give the card the rows of the drawing that differ from what it has, and say
+// where they are. Moving the selection touches two rows, not the whole panel.
+fn Window.send_changes(mut w: Window) -> [i32; 4] needs { WinWindow, heimdall_blood.win_apps.WinApps } {
+    let _ = WinWindow.gdi_flush()
+    // Alpha byte 255 = icon pixel (kept opaque by the shader).
+    let ir: u64 = 0u64
+    while ir + 3u64 < w.icon_rects.len() {
+        let x0 = std.num.max(w.icon_rects[ir], 0i32)
+        let x1 = std.num.min(w.icon_rects[ir] + w.icon_rects[ir + 2u64], w.width)
+        let y = std.num.max(w.icon_rects[ir + 1u64], 0i32)
+        let y1 = std.num.min(w.icon_rects[ir + 1u64] + w.icon_rects[ir + 3u64], w.height)
+        if x1 > x0 {
+            let line: Vec<u32> = Vec.filled((x1 - x0).to_u64(), 0u32)
+            let bytes = line.len() * 4u64
+            while y < y1 {
+                let at = w.back_bits + ((y * w.width + x0) * 4i32).to_u64()
+                let _ = WinWindow.mem_read32(mut line, at, bytes)
+                for i in 0u64..line.len() { line[i] = line[i] | 4278190080u32 }
+                let _ = WinWindow.mem_write32(at, line.view_of(), bytes)
+                y += 1i32
+            }
+        }
+        ir += 4u64
+    }
+    let row = (w.width * 4i32).to_u64()
+    let size = row * w.height.to_u64()
+    let fresh = w.sent == 0u64 || w.sent_size != size
+    if fresh {
+        w.forget_sent()
+        w.sent = WinWindow.heap_alloc(WinWindow.process_heap(), 0u32, size)
+        w.sent_size = size
+    }
+    let top = 0i32
+    let bottom = w.height
+    if !fresh && w.sent != 0u64 {
+        while top < bottom && WinWindow.mem_compare(w.sent + top.to_u64() * row, w.back_bits + top.to_u64() * row, row) == 0i32 { top += 1i32 }
+        while bottom > top && WinWindow.mem_compare(w.sent + (bottom - 1i32).to_u64() * row, w.back_bits + (bottom - 1i32).to_u64() * row, row) == 0i32 { bottom -= 1i32 }
+    }
+    if bottom <= top { return [w.width, w.height, 0i32, 0i32] }
+    if w.sent != 0u64 { let _ = WinWindow.mem_copy(w.sent + top.to_u64() * row, w.back_bits + top.to_u64() * row, (bottom - top).to_u64() * row) }
+    // D3D11_BOX: left, top, front, right, bottom, back.
+    let part: [u32; 6] = [0u32, top.to_u32(), 0u32, w.width.to_u32(), bottom.to_u32(), 1u32]
+    heimdall_blood.win_apps.WinApps.com_update_part(gpu_slot(w.gpu_ctx, 48u64), w.gpu_ctx, w.gpu_content_tex, 0u32, part, w.back_bits + top.to_u64() * row, row.to_u32(), 0u32)
+    [0i32, top, w.width, bottom]
+}
+
 fn Window.gpu_present(mut w: Window, upload: bool) -> bool needs { WinWindow, heimdall_blood.win_apps.WinApps } {
     if w.hwnd == 0u64 || w.back_bits == 0u64 || w.width <= 0i32 || w.height <= 0i32 { w.gpu_fail = 101i32; return false }
     if w.raw.len() != (w.width * w.height).to_u64() { w.gpu_fail = 102i32; return false }
@@ -2781,12 +2941,18 @@ fn Window.gpu_present(mut w: Window, upload: bool) -> bool needs { WinWindow, he
         w.gpu_rtv = 0u64
         gpu_release(w.gpu_content_tex)
         gpu_release(w.gpu_content_srv)
+        gpu_release(w.gpu_glass_srv)
+        gpu_release(w.gpu_glass_rtv)
+        w.gpu_glass_srv = 0u64
+        w.gpu_glass_rtv = 0u64
+        w.glass_for = []
         gpu_release(w.gpu_off_tex)
         gpu_release(w.gpu_staging)
         w.gpu_off_tex = 0u64
         w.gpu_staging = 0u64
         w.gpu_content_tex = 0u64
         w.gpu_content_srv = 0u64
+        w.forget_sent()
         if w.gpu_swap != 0u64 { let _ = heimdall_blood.win_apps.WinApps.com_resize(gpu_slot(w.gpu_swap, 13u64), w.gpu_swap, 2u32, w.width.to_u32(), w.height.to_u32(), 87u32, 0u32) }
         w.gpu_w = w.width
         w.gpu_h = w.height
@@ -2824,33 +2990,10 @@ fn Window.gpu_present(mut w: Window, upload: bool) -> bool needs { WinWindow, he
         if made.0 == 0u64 { w.gpu_fail = 111i32; return false }
         w.gpu_content_tex = made.0
         w.gpu_content_srv = made.1
+        w.forget_sent()
     }
     let n = (w.width * w.height).to_u64()
-    if upload {
-    let _ = WinWindow.gdi_flush()
-    if w.present_frame.len() != n { w.present_frame = Vec.filled(n, 0u32) }
-    let _ = WinWindow.mem_read32(mut w.present_frame, w.back_bits, n * 4u64)
-    // Alpha byte 255 = icon pixel (kept opaque by the shader).
-    let ir: u64 = 0u64
-    while ir + 3u64 < w.icon_rects.len() {
-        let iy = w.icon_rects[ir + 1u64]
-        let end = iy + w.icon_rects[ir + 3u64]
-        while iy < end {
-            let ix = w.icon_rects[ir]
-            let ix_end = ix + w.icon_rects[ir + 2u64]
-            while ix < ix_end {
-                if ix >= 0i32 && ix < w.width && iy >= 0i32 && iy < w.height {
-                    let at = (iy * w.width + ix).to_u64()
-                    w.present_frame[at] = w.present_frame[at] | 4278190080u32
-                }
-                ix += 1i32
-            }
-            iy += 1i32
-        }
-        ir += 4u64
-    }
-    heimdall_blood.win_apps.WinApps.com_update(gpu_slot(w.gpu_ctx, 48u64), w.gpu_ctx, w.gpu_content_tex, 0u32, 0u64, w.present_frame.view_of(), (w.width * 4i32).to_u32(), 0u32)
-    }
+    let area = if upload { w.send_changes() } else { [w.width, w.height, 0i32, 0i32] }
     // GlassParams (original layout, 32 floats).
     let scale = w.dpi.to_f32() / 96.0f32
     let margin = w.glass_margin.to_f32()
@@ -2878,26 +3021,44 @@ fn Window.gpu_present(mut w: Window, upload: bool) -> bool needs { WinWindow, he
         w.list_top.to_f32(), 0.45f32, w.caret_level.to_f32() / 1000.0f32, 0.0f32,
         w.caret_x.to_f32(), w.caret_y.to_f32(), w.caret_w.to_f32(), w.caret_h.to_f32(),
     ]
-    let mapped: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
-    if heimdall_blood.win_apps.WinApps.com_map(gpu_slot(w.gpu_ctx, 14u64), w.gpu_ctx, w.gpu_cb, 0u32, 4u32, 0u32, mut mapped) < 0i32 { w.gpu_fail = 113i32; return false }
-    let _ = WinWindow.mem_writef(mapped[0], params, 160u64)
-    heimdall_blood.win_apps.WinApps.com_unmap(gpu_slot(w.gpu_ctx, 15u64), w.gpu_ctx, w.gpu_cb, 0u32)
+    if !w.gpu_params(params) { return false }
     if !w.gpu_frost() { return false }
+    // The buffer being drawn still holds the frame before last, so only what
+    // these two frames changed is drawn again.
+    let whole: Vec<i64> = [w.width.to_i64(), w.height.to_i64(), panel_h.to_i64(), w.present_opacity.to_i64(), w.present_zoom.to_i64(), w.base_px.to_i64(), w.capture_id.to_i64(), w.glass_radius.to_i64(), w.list_top.to_i64(), if light { 1i64 } else { 0i64 }]
+    let marks: [i32; 8] = [w.sel_x, w.sel_y, w.sel_x + w.sel_w, w.sel_y + w.sel_h, w.caret_x - 1i32, w.caret_y - 1i32, w.caret_x + w.caret_w + 1i32, w.caret_y + w.caret_h + 1i32]
+    // At rest the glass is drawn once and kept; while it fades and zooms in,
+    // glass and content are drawn together.
+    let rest = w.present_opacity == 1000i32 && w.present_zoom == 1000i32 && w.gpu_make_glass(whole, params)
     let views: [u64; 1] = [w.gpu_rtv]
     heimdall_blood.win_apps.WinApps.com_om(gpu_slot(w.gpu_ctx, 33u64), w.gpu_ctx, 1u32, views, 0u64)
-    // Only the caret faded: once both buffers hold this picture, its own few
-    // pixels are all there is to draw.
-    w.gpu_same = if upload { 0u32 } else { w.gpu_same + 1u32 }
-    let caret_only = w.gpu_same > 2u32 && w.gpu_swap != 0u64
-    let clear: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
-    if !caret_only { heimdall_blood.win_apps.WinApps.com_clear(gpu_slot(w.gpu_ctx, 50u64), w.gpu_ctx, w.gpu_rtv, clear) }
-    // Nothing is drawn below the panel's shadow.
+    if whole != w.last_whole {
+        area = [0i32, 0i32, w.width, w.height]
+        w.last_whole = whole
+    } else {
+        // The selection's corners and the caret are drawn by the shader. The
+        // caret also when it stayed put: its brightness may be new.
+        if marks[1] != w.last_marks[1] || marks[3] != w.last_marks[3] {
+            area = around(around(area, [marks[0], marks[1], marks[2], marks[3]]), [w.last_marks[0], w.last_marks[1], w.last_marks[2], w.last_marks[3]])
+        }
+        area = around(around(area, [marks[4], marks[5], marks[6], marks[7]]), [w.last_marks[4], w.last_marks[5], w.last_marks[6], w.last_marks[7]])
+    }
+    w.last_marks = marks
+    let draw = around(area, w.last_area)
+    w.last_area = area
+    if draw[0] < 0i32 { draw[0] = 0i32 }
+    if draw[1] < 0i32 { draw[1] = 0i32 }
+    // Nothing is drawn below the panel's shadow, only cleared.
     let used = std.num.min(w.height, w.glass_margin + panel_h + (56.0f32 * scale).to_i32())
-    let vp: [f32; 6] = if caret_only { [w.caret_x.to_f32() - 1.0f32, w.caret_y.to_f32() - 1.0f32, w.caret_w.to_f32() + 2.0f32, w.caret_h.to_f32() + 2.0f32, 0.0f32, 1.0f32] }
-        else { [0.0f32, 0.0f32, w.width.to_f32(), used.to_f32(), 0.0f32, 1.0f32] }
+    if draw[3] > used {
+        let clear: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        heimdall_blood.win_apps.WinApps.com_clear(gpu_slot(w.gpu_ctx, 50u64), w.gpu_ctx, w.gpu_rtv, clear)
+        draw = [0i32, 0i32, w.width, used]
+    }
+    let vp: [f32; 6] = [draw[0].to_f32(), draw[1].to_f32(), std.num.max(draw[2] - draw[0], 1i32).to_f32(), std.num.max(draw[3] - draw[1], 1i32).to_f32(), 0.0f32, 1.0f32]
     heimdall_blood.win_apps.WinApps.com_viewport(gpu_slot(w.gpu_ctx, 44u64), w.gpu_ctx, 1u32, vp)
-    heimdall_blood.win_apps.WinApps.com_setshader(gpu_slot(w.gpu_ctx, 9u64), w.gpu_ctx, w.gpu_ps, 0u64, 0u32)
-    let srvs: [u64; 2] = [w.gpu_back_srv, w.gpu_content_srv]
+    heimdall_blood.win_apps.WinApps.com_setshader(gpu_slot(w.gpu_ctx, 9u64), w.gpu_ctx, if rest { w.gpu_over } else { w.gpu_ps }, 0u64, 0u32)
+    let srvs: [u64; 2] = [if rest { w.gpu_glass_srv } else { w.gpu_back_srv }, w.gpu_content_srv]
     heimdall_blood.win_apps.WinApps.com_setsrv(gpu_slot(w.gpu_ctx, 8u64), w.gpu_ctx, 0u32, 2u32, srvs)
     heimdall_blood.win_apps.WinApps.com_draw(gpu_slot(w.gpu_ctx, 13u64), w.gpu_ctx, 3u32, 0u32)
     let none: [u64; 1] = [0u64]

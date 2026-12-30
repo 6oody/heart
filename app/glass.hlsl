@@ -26,7 +26,7 @@ cbuffer Params : register(b0)
     float2 uBackSize;   // backdrop texture size (px)
     float  uBlurLod;    // mip level used for the frost
     float  uShadow;     // shadow strength, 0..1
-    float4 uClip;       // x: top of the list (px), y: pull toward uBase, 0..1; z: caret 0..1
+    float4 uClip;       // x: top of the list (px), y: pull toward uBase, 0..1; z: caret 0..1, w: 1 = glass only
     float4 uCaret;      // text caret x, y, w, h (px)
 };
 
@@ -180,7 +180,7 @@ float4 ps(VSOut i) : SV_Target
         }
     }
 
-    if (uBase.a > 0.5)
+    [branch] if (uBase.a > 0.5 && uClip.w < 0.5)
     {
         float4 ct = gContent.Load(int3(int(px.x), int(px.y), 0));
         float2 sh = uSel.zw * 0.5;
@@ -211,7 +211,7 @@ float4 ps(VSOut i) : SV_Target
     }
 
     // Caret: a rounded bar the app fades in and out without redrawing text.
-    [branch] if (uClip.z > 0.0 && px.x < uCaret.x + uCaret.z + 1.0 && px.x > uCaret.x - 1.0 && uCaret.z > 0.0)
+    [branch] if (uClip.w < 0.5 && uClip.z > 0.0 && px.x < uCaret.x + uCaret.z + 1.0 && px.x > uCaret.x - 1.0 && uCaret.z > 0.0)
     {
         float2 half_ = uCaret.zw * 0.5;
         float cd = sdRound(px, uCaret.xy + half_, half_, half_.x);
@@ -224,4 +224,47 @@ float4 ps(VSOut i) : SV_Target
 
     float alpha = cov * uOpacity;
     return float4(saturate(col) * alpha, alpha + shadow);
+}
+
+// What the app drew, over glass that was rendered before (gBack). Same
+// result as ps for a panel at rest, for a fraction of the work: scrolling and
+// moving the selection change the text, not the glass.
+float4 over(VSOut i) : SV_Target
+{
+    float2 px = i.pos.xy;
+    int3 at = int3(int(px.x), int(px.y), 0);
+    float4 glass = gBack.Load(at);
+    float3 ct = gContent.Load(at).rgb;
+    float2 sh = uSel.zw * 0.5;
+    float2 sq = abs(px - uSel.xy - sh) - sh;
+    bool sel = uSelAlpha > 0.5 && max(sq.x, sq.y) < 0.0 && px.y >= uClip.x;
+    float3 df = ct - uBase.rgb;
+    float diff = max(max(abs(df.r), abs(df.g)), abs(df.b));
+    bool caret = uClip.z > 0.0 && px.x < uCaret.x + uCaret.z + 1.0 && px.x > uCaret.x - 1.0 && uCaret.z > 0.0;
+    [branch] if (!sel && !caret && diff <= 0.5 / 255.0)
+        return glass;
+    float2 half0 = uShape.zw * 0.5;
+    float cov = saturate(0.5 - sdRound(px, uShape.xy + half0, half0, uRadius));
+    float3 col = glass.rgb;
+    if (sel)
+    {
+        float ds = sdRound(px, uSel.xy + sh, sh, uSelRadius);
+        col = lerp(col, ct * cov, saturate(0.5 - ds));
+    }
+    else if (diff > 0.5 / 255.0)
+    {
+        float3 room = df > 0.0 ? 1.0 - uBase.rgb : uBase.rgb;
+        float3 need = abs(df) / max(room, 1e-3);
+        float a = saturate(max(max(need.r, need.g), need.b));
+        if (gContent.Load(at).a > 0.5) a = max(a, smoothstep(0.02, 0.10, diff));
+        col = lerp(col, saturate(uBase.rgb + df / a) * cov, a * cov);
+    }
+    if (caret)
+    {
+        float2 half_ = uCaret.zw * 0.5;
+        float cd = sdRound(px, uCaret.xy + half_, half_, half_.x);
+        float3 ink = uDark > 0.5 ? float3(1.0, 1.0, 1.0) : float3(0.04, 0.05, 0.16);
+        col = lerp(col, ink, saturate(0.5 - cd) * uClip.z * 0.92);
+    }
+    return float4(col, glass.a);
 }

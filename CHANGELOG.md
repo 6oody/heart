@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.4.0
+
+- **Opens at once, also after a long break.** Heart now draws its glass itself instead of waking the
+  graphics driver. First open after a break on the test PC: 15 ms instead of 219 ms (five rounds each,
+  memory taken away before every open). After a real 40-minute break: 78 ms instead of 281 ms.
+- **A third of the memory.** 26 MB instead of 80 MB while open. The look is the same.
+- **Screen readers.** Narrator, NVDA and other tools can read the search field, the best match, every
+  result and its position, and voice control can type and choose. Tested with NVDA on every build.
+- **Fixed: Heart crashed when it opened on a screen with another scale**, or hid itself again at once.
+  Now tested on five screens at 100, 125, 150 and 175 %, and with one unplugged while Heart is open.
+- **Home works over administrator programs.** Windows hides keys from ordinary programs there. Updating
+  the search service (Settings, File Search) adds a small helper that hands Home, and only Home, to Heart.
+- **Home repairs itself** if Windows drops Heart's keyboard hook, and after sleep. Home from remote
+  desktops and other simulated keyboards works too. Number-pad Home still belongs to the program in front.
+- Heart follows Windows' settings for high contrast, animations and transparency.
+- The search service no longer grows as programs create and delete temporary files.
+- Moving quickly through a long list takes more processor time than before while it moves (about twice);
+  a still panel takes none.
+
 ## 0.3.3
 
 - **Actions for any result.** Right-click it, or press the menu key, Shift + F10 or Ctrl + Space: open,
